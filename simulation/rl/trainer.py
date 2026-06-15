@@ -18,8 +18,7 @@ EPSILON_MIN          = 0.05
 EPSILON_DECAY        = 0.95   # multiplied after each episode
 
 # ── Reward shaping ────────────────────────────────────────────────────────────
-STALL_THRESHOLD_S    = 180.0  # cars must wait at least this long before penalty kicks in
-STALL_PENALTY_WEIGHT = 2.0    # extra normalised cost per stalled car (vs 1.0 for queued)
+STALL_THRESHOLD_S = 180.0  # penalty starts after this many seconds of waiting
 
 
 class RLTrainer:
@@ -136,9 +135,10 @@ class RLTrainer:
 
         stall_penalty = 0.0
         for direction in inter._direction_set:
-            if inter.stall_time.get(direction, 0.0) >= STALL_THRESHOLD_S:
+            stall_t = inter.stall_time.get(direction, 0.0)
+            if stall_t >= STALL_THRESHOLD_S:
                 stalled = self._dir_queue_count(inter, direction)
-                stall_penalty += stalled / QUEUE_NORM_CAP * STALL_PENALTY_WEIGHT
+                stall_penalty += stalled / QUEUE_NORM_CAP * (stall_t - STALL_THRESHOLD_S)
 
         return base - stall_penalty
 
