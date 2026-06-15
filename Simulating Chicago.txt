@@ -1,0 +1,23 @@
+﻿Ideas:
+https://www.iotforall.com/ai-iot-traffic-design
+* Green waves that optimize for people driving at 25 mph?
+* Retuning when collisions, block parties, construction events block roads
+* Prioritize green lights for buses
+* Incorporate data from Waze for real-time traffic updating?
+* Changing simulations when events (cubs game, lollapalooza) happen
+   * Simulate people at crosswalks in busy areas?
+* Change max speed and recalculate everything for when there’s bad weather (snow, rain)
+
+
+Simulation setup:
+* Work with 3 primary locations: home, work, third random location
+   * Third location: one of nearest 5 grocery stores, one of nearest pharmacies, gyms, etc
+* Potential starting locations: street parking spots, driveway or personal garage, public garage
+* Potential work locations: buildings anywhere outside fully residential areas?
+* Use Google’s Roads API to get path between locations
+* This will populate simulation with the ratio of turns being made at any intersection at any given time of day. To do this for an intersection at time t, can take a sample path that goes through it whose driver’s projected time to pass through the intersection is within time t-delta to t+delta. Projected time can be found by TomTom traffic data. Will have to look at TomTom more to see how else it can improve simulation
+   * ​​https://developer.tomtom.com/traffic-stats/documentation/api/traffic-density
+   * Generate paths, create a dataset for all intersections in the city so each intersection keeps track of at what time someone makes a turn or goes straight. So for each vertex and starting edge connected to the vertex, have a count for number of paths that went to each other adjacent edge. The ratio here will give the turning ratios. 
+* Can get road lengths, speed limits, assume constant acceleration to speed limit
+* Controls:
+For every intersection have 4 directions with car buildup. Nearest neighbors feed into the intersection’s edges, so we only need to consider the nearest neighbors then decide how long each green should be. Give reward when green begins at a time that allows the outflow from its most congested neighbor to match up with the back of the line at the light, otherwise try to match up with neighbor closer/farther from the city center. Congestion can just be total number of cars waiting at intersection.

@@ -1,0 +1,225 @@
+from __future__ import annotations
+import math
+import random
+from typing import Dict, Tuple
+
+import networkx as nx
+import osmnx as ox
+
+from .config import DEFAULT_GREEN_S, DEFAULT_YELLOW_S, DEFAULT_SPEED_LIMIT_MPS, MPH_TO_MPS, HIGHWAY_FLOWING_HEADWAY_S
+from .intersection import Intersection
+from .road_segment import RoadSegment
+
+
+def _bearing_to_direction(bearing: float) -> str:
+    """
+    Classify a compass bearing (degrees clockwise from north) as 'ns' or 'ew'.
+    NS: roughly north (315-45°) or south (135-225°).
+    EW: roughly east (45-135°) or west (225-315°).
+    """
+    b = bearing % 360
+    if b < 45 or b >= 315 or (135 <= b < 225):
+        return "ns"
+    return "ew"
+
+
+_HIGHWAY_OSM_TAGS = {"motorway", "motorway_link", "trunk", "trunk_link"}
+
+
+def _is_highway(edge_data: dict) -> bool:
+    """True for motorways and trunk roads (includes Lake Shore Drive / US-41)."""
+    hw = edge_data.get("highway", "")
+    if isinstance(hw, list):
+        hw = hw[0]
+    return str(hw).lower() in _HIGHWAY_OSM_TAGS
+
+
+def _parse_speed_limit(edge_data: dict) -> float:
+    """Extract speed limit in m/s from OSMnx edge attributes."""
+    raw = edge_data.get("maxspeed")
+    if raw is None:
+        return DEFAULT_SPEED_LIMIT_MPS
+    if isinstance(raw, list):
+        raw = raw[0]
+    try:
+        parts = str(raw).split()
+        val = float(parts[0])
+        unit = parts[1].lower() if len(parts) > 1 else "mph"
+        if "km" in unit or "kph" in unit:
+            return val / 3.6
+        return val * MPH_TO_MPS
+    except (ValueError, IndexError):
+        return DEFAULT_SPEED_LIMIT_MPS
+
+
+def _find_ramp_nodes(G: nx.MultiDiGraph) -> set:
+    """
+    Return the set of OSM nodes that sit at the boundary between highway
+    (motorway / trunk) edges and regular street edges.  These are the
+    physical on/off-ramp junction points.
+    """
+    highway_nodes: set = set()
+    regular_nodes: set = set()
+    for u, v, _key, data in G.edges(keys=True, data=True):
+        if _is_highway(data):
+            highway_nodes.update([u, v])
+        else:
+            regular_nodes.update([u, v])
+    return highway_nodes & regular_nodes
+
+
+def _assign_ramp_distances(
+    G: nx.MultiDiGraph,
+    intersections: Dict[int, Intersection],
+    ramp_nodes: set,
+) -> None:
+    """
+    Set Intersection.distance_to_ramp_m for every intersection using the
+    Euclidean (great-circle approximation) distance to the nearest ramp node.
+    If no ramp nodes exist the attribute keeps its default of float('inf').
+    """
+    if not ramp_nodes:
+        return
+
+    ramp_coords = [
+        (G.nodes[n]["y"], G.nodes[n]["x"])
+        for n in ramp_nodes
+        if n in G.nodes
+    ]
+    if not ramp_coords:
+        return
+
+    LAT_M = 111_000.0       # metres per degree latitude
+    LON_M = 82_500.0        # metres per degree longitude at ~42°N (Chicago)
+
+    for inter in intersections.values():
+        best_sq = float("inf")
+        best_dy = 0.0
+        best_dx = 0.0
+        for rlat, rlon in ramp_coords:
+            dy = (rlat - inter.lat) * LAT_M   # + = north
+            dx = (rlon - inter.lon) * LON_M   # + = east
+            sq = dy * dy + dx * dx
+            if sq < best_sq:
+                best_sq, best_dy, best_dx = sq, dy, dx
+        inter.distance_to_ramp_m = best_sq ** 0.5
+        if best_sq > 0.0:
+            angle = math.atan2(best_dx, best_dy)   # 0 = north, π/2 = east
+            inter.ramp_sin = math.sin(angle)
+            inter.ramp_cos = math.cos(angle)
+        else:
+            inter.ramp_sin = 0.0
+            inter.ramp_cos = 0.0
+
+
+def build_sim_graph(
+    address: str = "The Loop, Chicago, Illinois, USA",
+    dist_m: int = 800,
+    green_s: float = DEFAULT_GREEN_S,
+    yellow_s: float = DEFAULT_YELLOW_S,
+    seed: int = 42,
+) -> Tuple[nx.MultiDiGraph, Dict[int, Intersection], Dict[Tuple[int, int, int], RoadSegment]]:
+    """
+    Download a drive network centered on `address` within `dist_m` meters,
+    then build Intersection and RoadSegment objects for the simulation.
+
+    Returns
+    -------
+    G               : raw OSMnx MultiDiGraph
+    intersections   : node_id → Intersection
+    road_segments   : (u, v, key) → RoadSegment
+    """
+    rng = random.Random(seed)
+    cycle_s = 2 * (green_s + yellow_s)
+
+    print(f"Fetching street graph for '{address}' (radius={dist_m}m)...")
+    G = ox.graph_from_address(address=address, dist=dist_m, network_type="drive")
+    G = ox.add_edge_bearings(G)
+    print(f"  {G.number_of_nodes()} nodes, {G.number_of_edges()} edges")
+
+    intersections: Dict[int, Intersection] = {}
+    road_segments: Dict[Tuple[int, int, int], RoadSegment] = {}
+
+    # --- Build intersections ---
+    for node_id, data in G.nodes(data=True):
+        lat = data.get("y", 0.0)   # OSMnx geographic CRS: y=lat, x=lon
+        lon = data.get("x", 0.0)
+        offset = rng.uniform(0, cycle_s)  # random phase offset for each intersection
+        intersections[node_id] = Intersection(node_id, lat, lon, green_s, yellow_s, offset)
+
+    # --- Build road segments, assign edge directions, wire outgoing segments ---
+    for u, v, key, data in G.edges(keys=True, data=True):
+        edge_key = (u, v, key)
+        length_m = float(data.get("length", 100.0))
+        speed_mps = _parse_speed_limit(data)
+        bearing = float(data.get("bearing", 0.0))
+        direction = _bearing_to_direction(bearing)
+
+        seg = RoadSegment(edge_key, length_m, speed_mps, is_highway=_is_highway(data))
+        road_segments[edge_key] = seg
+
+        # Incoming edge direction at the downstream intersection
+        if v in intersections:
+            intersections[v].edge_directions[edge_key] = direction
+
+        # Wire outgoing segment from the upstream intersection
+        if u in intersections:
+            intersections[u].outgoing_segments[edge_key] = seg
+
+    # --- Build routing tables (no U-turns) ---
+    for node_id, intersection in intersections.items():
+        for in_key in intersection.edge_directions:
+            in_source = in_key[0]  # the node the car came from
+            # Valid exits: outgoing edges that don't return to in_source
+            out_keys = [
+                (u2, v2, k2)
+                for u2, v2, k2 in G.out_edges(node_id, keys=True)
+                if v2 != in_source
+            ]
+            intersection.routing[in_key] = out_keys
+
+    # --- Reconfigure each signal to only phase through present directions ---
+    # A 4-way intersection gets ["ew", "ns"]; a T-junction missing one leg
+    # still gets both if both directions are represented among its approaches.
+    # An intersection whose approaches are all in one direction gets 1 phase.
+    n_phases = {1: 0, 2: 0}
+    for intersection in intersections.values():
+        intersection.reconfigure_signal()
+        n = len(set(intersection.edge_directions.values()))
+        n_phases[n] = n_phases.get(n, 0) + 1
+    phase_summary = ", ".join(f"{n}-direction: {c}" for n, c in sorted(n_phases.items()) if c)
+    print(f"  Signal phases — {phase_summary}")
+    n_hw = sum(1 for s in road_segments.values() if s.is_highway)
+    print(f"  Highway segments (unbounded cap, {HIGHWAY_FLOWING_HEADWAY_S}s headway): {n_hw}")
+
+    ramp_nodes = _find_ramp_nodes(G)
+    _assign_ramp_distances(G, intersections, ramp_nodes)
+    print(f"  Highway ramp nodes (on/off-ramp junctions): {len(ramp_nodes)}")
+
+    return G, intersections, road_segments
+
+
+def segment_capacity_report(road_segments: Dict[Tuple[int, int, int], RoadSegment]) -> dict:
+    """Summary statistics on road segment capacities (finite-capacity segments only)."""
+    all_segs = list(road_segments.values())
+    segs = [s for s in all_segs if not s.is_highway]
+    if not segs:
+        return {}
+
+    by_capacity = sorted(segs, key=lambda s: s.max_capacity, reverse=True)
+    by_length = sorted(segs, key=lambda s: s.length_m)
+    lengths = [s.length_m for s in segs]
+    caps = [s.max_capacity for s in segs]
+
+    return {
+        "n_segments": len(all_segs),
+        "n_highway": len(all_segs) - len(segs),
+        "length_m": {"min": min(lengths), "max": max(lengths), "avg": sum(lengths) / len(lengths)},
+        "capacity": {"min": min(caps), "max": max(caps), "avg": sum(caps) / len(caps)},
+        "busiest_segment": by_capacity[0].edge_key,
+        "busiest_capacity": by_capacity[0].max_capacity,
+        "busiest_length_m": by_capacity[0].length_m,
+        "shortest_segment": by_length[0].edge_key,
+        "shortest_length_m": by_length[0].length_m,
+        "shortest_capacity": by_length[0].max_capacity,
+    }
