@@ -276,6 +276,146 @@ def _assign_ramp_distances(
             inter.ramp_cos = 0.0
 
 
+_DEFAULT_INJECT_RATE = 0.3   # Poisson cars/second injected at each boundary node
+
+
+def _assign_turn_weights(
+    G: nx.MultiDiGraph,
+    intersections: Dict[int, Intersection],
+) -> None:
+    """
+    Populate routing_weights on every intersection with a straight-ahead bias.
+    For each (in_edge → out_edge) pair:
+        weight = max(0.05, (1 + cos(bearing_diff)) / 2)
+    0° diff (straight) → 1.0; 90° (turn) → 0.5; 180° (U-turn) → 0.05 floor.
+    """
+    for nid, inter in intersections.items():
+        for in_key, out_keys in inter.routing.items():
+            if not out_keys:
+                continue
+            in_bearing = float(G.edges[in_key].get("bearing", 0.0))
+            weights = []
+            for out_key in out_keys:
+                out_bearing = float(G.edges[out_key].get("bearing", 0.0))
+                diff = (out_bearing - in_bearing + 180.0) % 360.0 - 180.0
+                w = max(0.05, (1.0 + math.cos(math.radians(diff))) / 2.0)
+                weights.append(w)
+            inter.routing_weights[in_key] = weights
+
+
+def _assign_parking_sinks(
+    G: nx.MultiDiGraph,
+    intersections: Dict[int, Intersection],
+) -> None:
+    """
+    Query Overpass for structured parking garages in the area, snap each to the
+    nearest intersection within 200 m, and set parking_sink_prob proportional to
+    capacity so that a fraction of arriving cars are absorbed.
+    """
+    try:
+        import requests as _req
+    except ImportError:
+        print("  [parking sinks] requests not available — skipping")
+        return
+
+    lats = [G.nodes[n]["y"] for n in G.nodes()]
+    lons = [G.nodes[n]["x"] for n in G.nodes()]
+    bbox_str = f"{min(lats)},{min(lons)},{max(lats)},{max(lons)}"
+    query = f"""
+[out:json][timeout:45];
+(
+  way["amenity"="parking"]["parking"~"multi-storey|underground"]({bbox_str});
+  way["amenity"="parking"]["capacity"]({bbox_str});
+  relation["amenity"="parking"]["parking"~"multi-storey|underground"]({bbox_str});
+);
+out center tags;
+"""
+    _HEADERS = {
+        "User-Agent": "ChicagoTrafficSim/1.0 (research project)",
+        "Accept": "application/json",
+    }
+    try:
+        resp = _req.post(
+            "https://overpass-api.de/api/interpreter",
+            data={"data": query},
+            headers=_HEADERS,
+            timeout=60,
+        )
+        resp.raise_for_status()
+        elements = resp.json().get("elements", [])
+    except Exception as exc:
+        print(f"  [parking sinks] Overpass query failed ({exc}) — skipping")
+        return
+
+    LAT_M = 111_000.0
+    LON_M = 82_500.0
+    MAX_SNAP_M = 200.0
+    inter_list = list(intersections.items())
+    n_snapped = 0
+
+    for elem in elements:
+        center = elem.get("center") or {}
+        lat = center.get("lat") or elem.get("lat")
+        lon = center.get("lon") or elem.get("lon")
+        if lat is None or lon is None:
+            continue
+        tags = elem.get("tags", {})
+        try:
+            capacity = int(tags.get("capacity", 0))
+        except (ValueError, TypeError):
+            capacity = 0
+
+        best_d = MAX_SNAP_M + 1.0
+        best_inter = None
+        for _nid, inter in inter_list:
+            dy = (inter.lat - lat) * LAT_M
+            dx = (inter.lon - lon) * LON_M
+            d = math.sqrt(dy * dy + dx * dx)
+            if d < best_d:
+                best_d = d
+                best_inter = inter
+
+        if best_inter is None:
+            continue
+        # capacity 1500 → 10%; 3000+ → 20% max; uncapacitated garages → 8%
+        prob = min(0.20, max(0.05, capacity / 15_000.0)) if capacity > 0 else 0.08
+        best_inter.parking_sink_prob = max(best_inter.parking_sink_prob, prob)
+        n_snapped += 1
+
+    print(f"  Parking garage sinks: {n_snapped} garages snapped to intersections")
+
+
+def _mark_boundary_nodes(
+    G: nx.MultiDiGraph,
+    intersections: Dict[int, Intersection],
+    outside_nodes: frozenset,
+) -> None:
+    """
+    Mark inside intersections that have at least one outgoing edge to an outside
+    node.  These boundary nodes:
+      - Get complexity_class = "boundary" (trained by a dedicated agent).
+      - Get inject_rate = _DEFAULT_INJECT_RATE (Poisson inflow each step).
+      - Get entry_edge_keys populated (incoming edges from outside nodes).
+        Poisson arrivals are enqueued here so the boundary node's signal meters
+        when injected cars enter the simulation.
+    """
+    n_boundary = 0
+    for nid, inter in intersections.items():
+        has_exit = any(v in outside_nodes for _, v, _ in G.out_edges(nid, keys=True))
+        if not has_exit:
+            continue
+        inter.is_boundary = True
+        inter.complexity_class = "boundary"
+        inter.inject_rate = _DEFAULT_INJECT_RATE
+        inter.entry_edge_keys = [
+            (u, nid, k)
+            for u, nid, k in G.in_edges(nid, keys=True)
+            if u in outside_nodes
+        ]
+        n_boundary += 1
+    print(f"  Boundary intersections (exit + inject): {n_boundary}")
+
+
 def build_sim_graph(
     address: str = "The Loop, Chicago, Illinois, USA",
     dist_m: int = 800,
@@ -301,16 +441,47 @@ def build_sim_graph(
         if tag not in ox.settings.useful_tags_way:
             ox.settings.useful_tags_way = list(ox.settings.useful_tags_way) + [tag]
 
-    print(f"Fetching street graph for '{address}' (radius={dist_m}m)...")
-    G = ox.graph_from_address(address=address, dist=dist_m, network_type="drive")
+    # Geocode the address to get the bbox centre for inside/outside classification.
+    _LAT_M = 111_000.0
+    _LON_M = 82_500.0
+    try:
+        _pt = ox.geocode(address)
+        center_lat, center_lon = float(_pt[0]), float(_pt[1])
+    except Exception:
+        center_lat, center_lon = 41.8837, -87.6317   # Loop centroid fallback
+    lat_deg = dist_m / _LAT_M
+    lon_deg = dist_m / (_LON_M * math.cos(math.radians(center_lat)))
+    _south = center_lat - lat_deg
+    _north = center_lat + lat_deg
+    _west  = center_lon - lon_deg
+    _east  = center_lon + lon_deg
+
+    def _in_bbox(lat: float, lon: float) -> bool:
+        return _south <= lat <= _north and _west <= lon <= _east
+
+    print(f"Fetching street graph for '{address}' (radius={dist_m}m, truncate_by_edge=True)...")
+    G = ox.graph_from_address(
+        address=address, dist=dist_m, network_type="drive", truncate_by_edge=True
+    )
     G = ox.add_edge_bearings(G)
-    print(f"  {G.number_of_nodes()} nodes, {G.number_of_edges()} edges")
+
+    inside_nodes: frozenset = frozenset(
+        nid for nid in G.nodes()
+        if _in_bbox(G.nodes[nid]["y"], G.nodes[nid]["x"])
+    )
+    outside_nodes: frozenset = frozenset(G.nodes()) - inside_nodes
+    print(
+        f"  {G.number_of_nodes()} nodes "
+        f"({len(inside_nodes)} inside, {len(outside_nodes)} outside bbox), "
+        f"{G.number_of_edges()} edges"
+    )
 
     intersections: Dict[int, Intersection] = {}
     road_segments: Dict[Tuple[int, int, int], RoadSegment] = {}
 
-    # --- Build intersections ---
-    for node_id, data in G.nodes(data=True):
+    # --- Build intersections (inside nodes only) ---
+    for node_id in inside_nodes:
+        data = G.nodes[node_id]
         lat = data.get("y", 0.0)   # OSMnx geographic CRS: y=lat, x=lon
         lon = data.get("x", 0.0)
         offset = rng.uniform(0, cycle_s)  # random phase offset for each intersection
@@ -366,6 +537,9 @@ def build_sim_graph(
                 ) == cross_dir
             ]
 
+    # --- Straight-ahead turn bias weights ---
+    _assign_turn_weights(G, intersections)
+
     # --- Reconfigure each signal to only phase through present directions ---
     # A 4-way intersection gets ["ew", "ns"]; a T-junction missing one leg
     # still gets both if both directions are represented among its approaches.
@@ -391,6 +565,12 @@ def build_sim_graph(
     ramp_nodes = _find_ramp_nodes(G)
     _assign_ramp_distances(G, intersections, ramp_nodes)
     print(f"  Highway ramp nodes (on/off-ramp junctions): {len(ramp_nodes)}")
+
+    # --- Parking garage sinks (requires network access) ---
+    _assign_parking_sinks(G, intersections)
+
+    # --- Mark boundary / exit nodes and wire injection segments ---
+    _mark_boundary_nodes(G, intersections, outside_nodes)
 
     return G, intersections, road_segments
 

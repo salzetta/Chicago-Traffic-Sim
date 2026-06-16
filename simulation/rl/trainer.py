@@ -23,7 +23,7 @@ STALL_THRESHOLD_S = 180.0  # penalty starts after this many seconds of waiting
 
 class RLTrainer:
     """
-    Wires two SharedDQNAgents to a SimulationEngine via per-intersection callbacks.
+    Wires three SharedDQNAgents to a SimulationEngine via per-intersection callbacks.
 
     Decision points
     ---------------
@@ -36,14 +36,16 @@ class RLTrainer:
          (state_k, action_k, reward_k, state_{k+1}) in the replay buffer.
       5. Triggers a gradient update every TRAIN_EVERY decisions.
 
-    Two networks
-    ------------
+    Three networks
+    --------------
     agent_standard — shared weights for intersections with ≤4 unique road
         connections (the vast majority: standard 4-way grid and T-junctions).
     agent_complex  — shared weights for intersections with 5+ unique road
         connections (Wacker Drive confluences, 5-way junctions, etc.).
-    Separating them prevents the unusual geometry of complex intersections
-    from polluting the gradients of the standard network.
+    agent_boundary — shared weights for the ~30 perimeter intersections that
+        have exit edges leaving the simulation bbox.  These see both inbound
+        injection traffic and outbound exiting cars, making their state
+        distribution different enough to warrant a separate network.
 
     Reward
     ------
@@ -58,16 +60,20 @@ class RLTrainer:
         self,
         agent_standard: SharedDQNAgent,
         agent_complex: SharedDQNAgent,
+        agent_boundary: SharedDQNAgent,
         intersections: Dict[int, Intersection],
     ):
         self.agent_standard = agent_standard
         self.agent_complex = agent_complex
+        self.agent_boundary = agent_boundary
         self._intersections = intersections
         self.epsilon = EPSILON_START
         self._pending: Dict[int, Tuple[np.ndarray, int]] = {}
         self._decisions = 0
 
     def _agent_for(self, inter: Intersection) -> SharedDQNAgent:
+        if inter.is_boundary:
+            return self.agent_boundary
         return self.agent_complex if inter.complexity_class == "complex" else self.agent_standard
 
     # ── State extraction ─────────────────────────────────────────────────────
@@ -189,7 +195,8 @@ class RLTrainer:
                 self._decisions += 1
                 if self._decisions % TRAIN_EVERY == 0:
                     self.agent_standard.update()
-                    self.agent_complex.update()  # no-op if buffer too small
+                    self.agent_complex.update()   # no-op if buffer too small
+                    self.agent_boundary.update()  # no-op if buffer too small
 
             self._pending[node_id] = (state, action)
 
@@ -227,10 +234,14 @@ class RLTrainer:
         """
         print(f"Training {n_episodes} episodes × {EPISODE_DURATION_S}s sim-time")
         dur_range = f"[{GREEN_DURATIONS[0]}..{GREEN_DURATIONS[-1]}] ({len(GREEN_DURATIONS)} choices)"
-        print(f"State dim: {STATE_DIM}  |  Durations: {dur_range}  |  "
-              f"Buffer cap: {self.agent_standard.buffer._buf.maxlen} (standard) / "
-              f"{self.agent_complex.buffer._buf.maxlen} (complex)")
-        print("-" * 70)
+        cap_s = self.agent_standard.buffer._buf.maxlen
+        cap_c = self.agent_complex.buffer._buf.maxlen
+        cap_b = self.agent_boundary.buffer._buf.maxlen
+        print(
+            f"State dim: {STATE_DIM}  |  Durations: {dur_range}  |  "
+            f"Buffer cap: {cap_s} (standard) / {cap_c} (complex) / {cap_b} (boundary)"
+        )
+        print("-" * 80)
 
         for ep in range(1, n_episodes + 1):
             engine.reset(seed=ep)
@@ -239,16 +250,20 @@ class RLTrainer:
             # One more update pass at episode end
             loss_s = self.agent_standard.update()
             loss_c = self.agent_complex.update()
+            loss_b = self.agent_boundary.update()
 
             self.epsilon = max(EPSILON_MIN, self.epsilon * EPSILON_DECAY)
 
-            loss_s_str = f"{loss_s:.4f}" if loss_s is not None else "—"
-            loss_c_str = f"{loss_c:.4f}" if loss_c is not None else "—"
+            def _fmt(x):
+                return f"{x:.4f}" if x is not None else "—"
+
             print(
                 f"Ep {ep:3d}/{n_episodes} | "
                 f"passed={stats['cars_passed']:6d} | "
                 f"queued={stats['cars_queued']:4d} | "
                 f"ε={self.epsilon:.3f} | "
-                f"buf={len(self.agent_standard.buffer):5d}/{len(self.agent_complex.buffer):3d} | "
-                f"loss={loss_s_str}/{loss_c_str}"
+                f"buf={len(self.agent_standard.buffer):5d}/"
+                f"{len(self.agent_complex.buffer):3d}/"
+                f"{len(self.agent_boundary.buffer):3d} | "
+                f"loss={_fmt(loss_s)}/{_fmt(loss_c)}/{_fmt(loss_b)}"
             )

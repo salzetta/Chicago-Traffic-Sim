@@ -6,6 +6,32 @@ from .config import *
 
 
 # ---------------------------------------------------------------------------
+# Integer allocation helper
+# ---------------------------------------------------------------------------
+
+def _weighted_split(n: int, weights: list) -> list:
+    """
+    Distribute n (integer) items among buckets proportionally to weights.
+    Uses the largest-remainder method so the output always sums to exactly n.
+    """
+    k = len(weights)
+    if k == 0:
+        return []
+    total_w = sum(weights)
+    if total_w <= 0:
+        base = [n // k] * k
+        for i in range(n % k):
+            base[i] += 1
+        return base
+    fracs = [n * w / total_w for w in weights]
+    floors = [int(f) for f in fracs]
+    order = sorted(range(k), key=lambda i: fracs[i] - floors[i], reverse=True)
+    for i in order[: n - sum(floors)]:
+        floors[i] += 1
+    return floors
+
+
+# ---------------------------------------------------------------------------
 # Throughput helpers
 # ---------------------------------------------------------------------------
 
@@ -268,8 +294,9 @@ class Intersection:
             "N": None, "S": None, "E": None, "W": None,
         }
 
-        # "standard" for 4-or-fewer unique road connections; "complex" for 5+.
-        # Set by build_sim_graph() via _classify_complexity().
+        # "standard" for 4-or-fewer unique road connections; "complex" for 5+;
+        # "boundary" for inside nodes on the simulation perimeter (exit edges).
+        # Set by build_sim_graph() via _classify_complexity() / _mark_boundary_nodes().
         self.complexity_class: str = "standard"
 
         # Left-turn lane data.  Set by build_sim_graph() before reconfigure_signal().
@@ -281,6 +308,21 @@ class Intersection:
         self.left_turn_fraction: Dict[Tuple[int, int, int], float] = {}
         self.queues_left: Dict[Tuple[int, int, int], int] = defaultdict(int)
         self.routing_left: Dict[Tuple[int, int, int], List[Tuple[int, int, int]]] = {}
+
+        # Boundary / sink attributes — set by build_sim_graph().
+        # is_boundary       : True for nodes on the simulation perimeter.
+        # parking_sink_prob : fraction of arriving cars that park (absorbed, not routed).
+        # inject_rate       : Poisson rate (cars/second) of incoming boundary traffic.
+        # routing_weights   : bearing-based weights aligned with routing[key] lists.
+        # inward_segments   : outgoing RoadSegments toward interior (used for injection).
+        self.is_boundary: bool = False
+        self.parking_sink_prob: float = 0.0
+        self.inject_rate: float = 0.0
+        self.routing_weights: Dict[Tuple[int, int, int], List[float]] = {}
+        # Incoming edge keys whose source is an outside (boundary) node.
+        # Poisson arrivals are enqueued here each step so the boundary signal
+        # controls when injected cars flow into the simulation interior.
+        self.entry_edge_keys: List[Tuple[int, int, int]] = []
 
     def reconfigure_signal(self) -> None:
         """
@@ -330,11 +372,19 @@ class Intersection:
         """
         Route an arriving platoon.
 
-        If the edge has a dedicated left-turn lane, a fraction of cars peel off
-        into the separate left-turn queue (they always stop — no green wave —
-        because they need the protected left-turn phase).  The remainder follows
-        the normal green-wave / queue-catch-up logic for through traffic.
+        If the intersection is near a parking garage, a fraction of arriving
+        cars pull in (parking_sink_prob).  The remainder follows the normal
+        green-wave / queue-catch-up path, with left-turners split off first.
         """
+        # ---- Parking sink: absorb some cars before any routing -----------
+        if self.parking_sink_prob > 0.0 and n_arrived > 0:
+            n_park = int(n_arrived * self.parking_sink_prob + 0.5)  # round-half-up
+            if n_park > 0:
+                self.total_cars_passed += n_park
+                n_arrived -= n_park
+                if n_arrived <= 0:
+                    return
+
         # ---- Split left-turners off first --------------------------------
         fraction_left = self.left_turn_fraction.get(edge_key, 0.0)
         n_left = round(n_arrived * fraction_left) if fraction_left > 0.0 else 0
@@ -465,20 +515,23 @@ class Intersection:
     ) -> int:
         """
         Shared routing step for both green-wave and queued dispatch.
-        Distributes n_cars evenly across outgoing segments (no U-turns).
+        Distributes n_cars across outgoing segments weighted by bearing similarity
+        (straight-ahead bias via routing_weights), equal split if no weights stored.
         Returns the number actually sent (may be less than n_cars if outgoing
         segments are at capacity — caller keeps the remainder in the queue).
         Cars with no valid outgoing route exit the simulation and are fully counted.
         """
         out_keys = self.routing.get(in_edge_key, [])
         if not out_keys:
-            return n_cars  # boundary node — all cars leave simulation
+            return n_cars  # dead-end or boundary — all cars leave simulation
 
-        per_route = n_cars // len(out_keys)
-        remainder = n_cars % len(out_keys)
+        weights = self.routing_weights.get(in_edge_key)
+        allocations = _weighted_split(
+            n_cars, weights if weights else [1.0] * len(out_keys)
+        )
+
         total_sent = 0
-        for i, out_key in enumerate(out_keys):
-            out_n = per_route + (1 if i < remainder else 0)
+        for out_key, out_n in zip(out_keys, allocations):
             if out_n <= 0:
                 continue
             seg = self.outgoing_segments.get(out_key)

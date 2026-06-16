@@ -1,9 +1,22 @@
 from __future__ import annotations
+import math
 import random
 from typing import Dict, List, Optional, Tuple
 
 from .intersection import Intersection
 from .road_segment import RoadSegment
+
+
+def _poisson_sample(rate: float, rng: random.Random) -> int:
+    """Sample from Poisson(rate) via Knuth's algorithm. Works well for rate < ~20."""
+    if rate <= 0.0:
+        return 0
+    L = math.exp(-rate)
+    k, p = 0, 1.0
+    while p > L:
+        k += 1
+        p *= rng.random()
+    return k - 1
 
 
 class SimulationEngine:
@@ -30,6 +43,7 @@ class SimulationEngine:
         self.road_segments = road_segments
         self.dt = time_step_s
         self.current_time = 0.0
+        self._rng = random.Random(42)
 
     def seed_traffic(self, avg_occupancy: float = 0.3, seed: int = 42) -> None:
         """
@@ -60,6 +74,7 @@ class SimulationEngine:
             seg._in_transit.clear()
             seg.cars_in_transit = 0
         self.current_time = 0.0
+        self._rng = random.Random(seed)
         self.seed_traffic(avg_occupancy=avg_occupancy, seed=seed)
 
     def step(self) -> None:
@@ -67,7 +82,20 @@ class SimulationEngine:
         for intersection in self.intersections.values():
             intersection.step(self.dt, self.current_time)
 
-        # 2. Deliver arriving platoons; each intersection decides green-wave vs queue
+        # 2. Inject Poisson arrivals at boundary nodes.
+        #    Cars are enqueued into the boundary node's own queue (keyed by the
+        #    incoming outside-edge) so the boundary signal meters when they enter.
+        for inter in self.intersections.values():
+            if inter.inject_rate > 0.0 and inter.entry_edge_keys:
+                n = _poisson_sample(inter.inject_rate * self.dt, self._rng)
+                if n > 0:
+                    n_per = max(1, n // len(inter.entry_edge_keys))
+                    for ek in inter.entry_edge_keys:
+                        inter.queues[ek] += n_per
+
+        # 3. Deliver arriving platoons; each intersection decides green-wave vs queue.
+        #    Cars reaching outside nodes (boundary exits) silently vanish — they were
+        #    already counted in total_cars_passed when dispatched from the inside node.
         for edge_key, seg in self.road_segments.items():
             arrived = seg.collect_arrivals(self.current_time)
             if arrived > 0 and seg.to_node in self.intersections:
