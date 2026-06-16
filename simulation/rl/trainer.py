@@ -74,6 +74,13 @@ class RLTrainer:
 
     @staticmethod
     def _dir_queue_count(inter: Intersection, direction: str) -> int:
+        if direction.endswith("_left"):
+            base = direction[: -len("_left")]
+            return sum(
+                count for key, count in inter.queues_left.items()
+                if inter.edge_directions.get(key) == base
+                and key in inter.left_turn_edges
+            )
         return sum(
             count for key, count in inter.queues.items()
             if inter.edge_directions.get(key) == direction
@@ -86,12 +93,21 @@ class RLTrainer:
     def _local_features(self, inter: Intersection) -> List[float]:
         active_dir = inter.traffic_light.active_direction
         return [
+            # Through-traffic queues / stall / phase-active (ns then ew)
             self._dir_queue_norm(inter, "ns"),
             min(1.0, inter.stall_time.get("ns", 0.0) / STALL_NORM_S),
             1.0 if active_dir == "ns" else 0.0,
             self._dir_queue_norm(inter, "ew"),
             min(1.0, inter.stall_time.get("ew", 0.0) / STALL_NORM_S),
             1.0 if active_dir == "ew" else 0.0,
+            # Protected left-turn queues / stall / phase-active (ns_left then ew_left)
+            self._dir_queue_norm(inter, "ns_left"),
+            min(1.0, inter.stall_time.get("ns_left", 0.0) / STALL_NORM_S),
+            1.0 if active_dir == "ns_left" else 0.0,
+            self._dir_queue_norm(inter, "ew_left"),
+            min(1.0, inter.stall_time.get("ew_left", 0.0) / STALL_NORM_S),
+            1.0 if active_dir == "ew_left" else 0.0,
+            # Ramp proximity + one-way corridor indicators
             min(1.0, inter.distance_to_ramp_m / MAX_RAMP_DIST_M),
             inter.ramp_sin,
             inter.ramp_cos,
@@ -134,9 +150,11 @@ class RLTrainer:
         Stall penalty: for each direction stalled > 3 min, add
         STALL_PENALTY_WEIGHT × stalled_cars / QUEUE_NORM_CAP extra cost.
         """
-        ns = self._dir_queue_count(inter, "ns")
-        ew = self._dir_queue_count(inter, "ew")
-        base = -((ns + ew) / (QUEUE_NORM_CAP * 2))
+        ns      = self._dir_queue_count(inter, "ns")
+        ns_left = self._dir_queue_count(inter, "ns_left")
+        ew      = self._dir_queue_count(inter, "ew")
+        ew_left = self._dir_queue_count(inter, "ew_left")
+        base = -((ns + ns_left + ew + ew_left) / (QUEUE_NORM_CAP * 2))
 
         stall_penalty = 0.0
         for direction in inter._direction_set:

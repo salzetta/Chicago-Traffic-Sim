@@ -272,25 +272,45 @@ class Intersection:
         # Set by build_sim_graph() via _classify_complexity().
         self.complexity_class: str = "standard"
 
+        # Left-turn lane data.  Set by build_sim_graph() before reconfigure_signal().
+        # left_turn_edges  : set of incoming edge keys that have a dedicated left-turn lane.
+        # left_turn_fraction: edge_key → fraction of arriving cars that join the left queue.
+        # queues_left      : separate per-edge queue for left-turning cars.
+        # routing_left     : edge_key → list of perpendicular outgoing edge keys.
+        self.left_turn_edges: set = set()
+        self.left_turn_fraction: Dict[Tuple[int, int, int], float] = {}
+        self.queues_left: Dict[Tuple[int, int, int], int] = defaultdict(int)
+        self.routing_left: Dict[Tuple[int, int, int], List[Tuple[int, int, int]]] = {}
+
     def reconfigure_signal(self) -> None:
         """
-        Replace the placeholder light with one whose phases match the directions
-        that actually have incoming edges here.
+        Replace the placeholder light with phases that match the actual geometry.
 
-        - 4-way grid intersection → ["ew", "ns"]  (2 phases, same as before)
-        - T-junction missing the south leg → still ["ew", "ns"] if N is present
-        - Intersection with only EW approaches → ["ew"]  (1 phase, no wasted NS green)
+        For each direction present (e.g. "ns", "ew"), if any incoming edge in
+        that direction has a dedicated left-turn lane a protected left-turn phase
+        ("ns_left", "ew_left") is prepended — the standard US lead-left order:
+            ns_left → ns → ew_left → ew  (phases without left turns are omitted)
         """
         dirs = sorted(set(self.edge_directions.values()))
-        self._direction_set = set(dirs)
-        if dirs:
+        phases: List[str] = []
+        for d in dirs:
+            # Protected left turn phase if any approach in this direction has a lane
+            if any(
+                k in self.left_turn_edges
+                for k, ed in self.edge_directions.items()
+                if ed == d
+            ):
+                phases.append(f"{d}_left")
+            phases.append(d)
+        self._direction_set = set(phases)
+        if phases:
             self.traffic_light = TrafficLight(
-                dirs, self._green_s, self._yellow_s, self._offset_s
+                phases, self._green_s, self._yellow_s, self._offset_s
             )
 
     @property
     def total_queued(self) -> int:
-        return sum(self.queues.values())
+        return sum(self.queues.values()) + sum(self.queues_left.values())
 
     def enqueue(self, edge_key: Tuple[int, int, int], n_cars: int) -> None:
         """Direct queue write — used for seeding initial traffic only."""
@@ -308,34 +328,42 @@ class Intersection:
         headway_s: float,
     ) -> None:
         """
-        Route an arriving platoon to either the green-wave fast path or the
-        queue slow path based on signal state and current queue depth.
-        headway_s is the inter-car time gap on the upstream segment.
+        Route an arriving platoon.
+
+        If the edge has a dedicated left-turn lane, a fraction of cars peel off
+        into the separate left-turn queue (they always stop — no green wave —
+        because they need the protected left-turn phase).  The remainder follows
+        the normal green-wave / queue-catch-up logic for through traffic.
         """
+        # ---- Split left-turners off first --------------------------------
+        fraction_left = self.left_turn_fraction.get(edge_key, 0.0)
+        n_left = round(n_arrived * fraction_left) if fraction_left > 0.0 else 0
+        n_through = n_arrived - n_left
+
+        if n_left > 0:
+            self.queues_left[edge_key] += n_left
+
+        if n_through <= 0:
+            return
+
+        # ---- Through traffic: green-wave or queue catch-up ---------------
         existing_queue = self.queues.get(edge_key, 0)
         edge_dir = self.edge_directions.get(edge_key)
         active_dir = self.traffic_light.active_direction
         green_for_edge = edge_dir is not None and active_dir == edge_dir
 
         if green_for_edge and existing_queue == 0:
-            # ---- Green-wave path ----------------------------------------
-            # Platoon arrives at full speed; no cars blocking the stop line.
-            # Cars that can't clear before yellow ends, or that can't fit on
-            # any outgoing segment, catch the back of the forming queue instead.
             green_rem = self.traffic_light.green_remaining()
-            n_flow = cars_through_green_flowing(n_arrived, green_rem, headway_s)
-            n_stop = n_arrived - n_flow
+            n_flow = cars_through_green_flowing(n_through, green_rem, headway_s)
+            n_stop = n_through - n_flow
             if n_flow > 0:
                 sent = self._dispatch(edge_key, n_flow, current_time)
                 self.total_cars_passed += sent
-                n_stop += n_flow - sent  # spillback: outgoing segments were full
+                n_stop += n_flow - sent
             if n_stop > 0:
                 self.queues[edge_key] += n_stop
         else:
-            # ---- Queue catch-up path ------------------------------------
-            # Platoon decelerates to the back of the queue (or to a red
-            # light) and waits for the next green phase.
-            self.queues[edge_key] += n_arrived
+            self.queues[edge_key] += n_through
 
     # ------------------------------------------------------------------
     # Scheduled green-phase dispatch (called by step())
@@ -369,22 +397,27 @@ class Intersection:
     def _update_stall_timers(self, dt: float, active_dir: Optional[str]) -> None:
         """
         Increment per-direction stall timers each simulation step.
-        A direction's timer resets to 0 while it is green (being served) or
-        while its queue is empty.  Unserved directions with waiting cars accumulate
-        stall time; the RL reward penalises directions that exceed 3 minutes.
+        Left-turn directions ("ns_left", "ew_left") check queues_left; through
+        directions ("ns", "ew") check the regular queues.
         """
         for direction in self._direction_set:
             if direction == active_dir:
                 self.stall_time[direction] = 0.0
             else:
-                dir_q = sum(
-                    q for k, q in self.queues.items()
-                    if self.edge_directions.get(k) == direction
-                )
-                if dir_q > 0:
-                    self.stall_time[direction] = (
-                        self.stall_time.get(direction, 0.0) + dt
+                if direction.endswith("_left"):
+                    base_dir = direction[: -len("_left")]
+                    dir_q = sum(
+                        q for k, q in self.queues_left.items()
+                        if self.edge_directions.get(k) == base_dir
+                        and k in self.left_turn_edges
                     )
+                else:
+                    dir_q = sum(
+                        q for k, q in self.queues.items()
+                        if self.edge_directions.get(k) == direction
+                    )
+                if dir_q > 0:
+                    self.stall_time[direction] = self.stall_time.get(direction, 0.0) + dt
                 else:
                     self.stall_time[direction] = 0.0
 
@@ -392,21 +425,37 @@ class Intersection:
         self, active_dir: str, green_s: float, current_time: float
     ) -> None:
         """
-        Drain queued (stopped) cars using the acceleration-from-rest model.
-        Only the cars that actually fit on outgoing segments leave the queue;
-        the rest stay and get another chance next green (spillback).
+        Drain queued cars using the acceleration-from-rest model.
+
+        For a normal direction ("ns", "ew") drain the through queue.
+        For a left-turn direction ("ns_left", "ew_left") drain queues_left on
+        edges that have a left-turn lane, routing them to perpendicular streets.
         """
-        for in_key, direction in self.edge_directions.items():
-            if direction != active_dir:
-                continue
-            queue = self.queues.get(in_key, 0)
-            if queue == 0:
-                continue
-            n = cars_through_green(queue, green_s)
-            if n > 0:
-                sent = self._dispatch(in_key, n, current_time)
-                self.queues[in_key] -= sent
-                self.total_cars_passed += sent
+        if active_dir.endswith("_left"):
+            base_dir = active_dir[: -len("_left")]
+            for in_key, direction in self.edge_directions.items():
+                if direction != base_dir or in_key not in self.left_turn_edges:
+                    continue
+                queue = self.queues_left.get(in_key, 0)
+                if queue == 0:
+                    continue
+                n = cars_through_green(queue, green_s)
+                if n > 0:
+                    sent = self._dispatch_left(in_key, n, current_time)
+                    self.queues_left[in_key] -= sent
+                    self.total_cars_passed += sent
+        else:
+            for in_key, direction in self.edge_directions.items():
+                if direction != active_dir:
+                    continue
+                queue = self.queues.get(in_key, 0)
+                if queue == 0:
+                    continue
+                n = cars_through_green(queue, green_s)
+                if n > 0:
+                    sent = self._dispatch(in_key, n, current_time)
+                    self.queues[in_key] -= sent
+                    self.total_cars_passed += sent
 
     def _dispatch(
         self,
@@ -437,4 +486,29 @@ class Intersection:
                 total_sent += seg.dispatch(out_n, current_time)
             else:
                 total_sent += out_n  # no segment object → exits simulation
+        return total_sent
+
+    def _dispatch_left(
+        self,
+        in_edge_key: Tuple[int, int, int],
+        n_cars: int,
+        current_time: float,
+    ) -> int:
+        """Like _dispatch but routes left-turn cars onto perpendicular outgoing segments."""
+        out_keys = self.routing_left.get(in_edge_key, [])
+        if not out_keys:
+            return n_cars  # no perpendicular exit — cars leave simulation
+
+        per_route = n_cars // len(out_keys)
+        remainder = n_cars % len(out_keys)
+        total_sent = 0
+        for i, out_key in enumerate(out_keys):
+            out_n = per_route + (1 if i < remainder else 0)
+            if out_n <= 0:
+                continue
+            seg = self.outgoing_segments.get(out_key)
+            if seg is not None:
+                total_sent += seg.dispatch(out_n, current_time)
+            else:
+                total_sent += out_n
         return total_sent

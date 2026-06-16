@@ -51,6 +51,7 @@ class SimulationEngine:
         """Reset all state for a new training episode."""
         for inter in self.intersections.values():
             inter.queues.clear()
+            inter.queues_left.clear()
             inter.total_cars_passed = 0
             inter._green_dispatched = False
             inter.stall_time.clear()

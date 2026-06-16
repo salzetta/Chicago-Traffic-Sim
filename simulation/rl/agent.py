@@ -25,12 +25,13 @@ GREEN_DURATIONS: list = [round(5.0 + i * 0.1, 1) for i in range(851)]
 #   ns_queue_norm, ns_stall_norm, ns_is_green,
 #   ew_queue_norm, ew_stall_norm, ew_is_green
 MAX_NEIGHBORS = 4
-_LOCAL_DIM = 9   # 7 queue/stall/phase features + ramp_sin + ramp_cos
-_NBR_DIM = 1     # one bit per neighbor: is their green aligned with our outgoing edge?
-STATE_DIM = _LOCAL_DIM + MAX_NEIGHBORS * _NBR_DIM   # = 13
+_LOCAL_DIM = 17  # 11 original + 6 left-turn features (ns_left/ew_left: queue, stall, is_green)
+_NBR_DIM = 3     # green_aligned, phase_elapsed_norm, phase_remaining_norm
+STATE_DIM = _LOCAL_DIM + MAX_NEIGHBORS * _NBR_DIM   # = 29
 QUEUE_NORM_CAP = 50.0       # queue counts clipped to [0, QUEUE_NORM_CAP]
 MAX_RAMP_DIST_M = 1000.0    # ramp distance saturates at 1 km → feature = 1.0
 STALL_NORM_S = 180.0        # 3-minute stall → feature = 1.0
+PHASE_NORM_S = 90.0         # max green duration → normalises phase elapsed/remaining
 
 
 class _DQNNet(nn.Module):

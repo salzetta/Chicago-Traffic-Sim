@@ -11,6 +11,60 @@ from .intersection import Intersection
 from .road_segment import RoadSegment
 
 
+_TURN_TAGS = ["turn:lanes", "turn:lanes:forward", "turn:lanes:backward"]
+
+
+def _parse_left_fraction(turn_val) -> float:
+    """
+    Parse a turn:lanes string such as "left|through|right" and return the
+    fraction of lanes that can turn left (0.0 if none).
+
+    Shared lanes like "left;through" contribute 1/k where k is the number of
+    movements in that lane, reflecting the proportion of cars that turn left.
+    """
+    if not turn_val:
+        return 0.0
+    if isinstance(turn_val, list):
+        # OSMnx may merge duplicate edges into a list; take the first entry.
+        turn_val = next((v for v in turn_val if v), None)
+        if not turn_val:
+            return 0.0
+    lanes = str(turn_val).split("|")
+    total = len(lanes)
+    left_weight = 0.0
+    for lane in lanes:
+        movements = [m.strip() for m in lane.split(";") if m.strip()]
+        if not movements:
+            movements = ["through"]
+        if "left" in movements:
+            left_weight += 1.0 / len(movements)
+    return left_weight / total if total else 0.0
+
+
+def _assign_left_turn_lanes(
+    G: nx.MultiDiGraph,
+    intersections: Dict[int, Intersection],
+) -> None:
+    """
+    Inspect each incoming edge's turn:lanes tag.  Edges with a left-turn lane
+    are recorded on the downstream intersection so reconfigure_signal() can
+    add a protected left-turn phase, and handle_arrival() can split arriving
+    cars into separate left-turn and through queues.
+    """
+    n_lt = 0
+    for u, v, k, data in G.edges(keys=True, data=True):
+        if v not in intersections:
+            continue
+        tl_val = data.get("turn:lanes") or data.get("turn:lanes:forward")
+        fraction = _parse_left_fraction(tl_val)
+        if fraction > 0.0:
+            edge_key = (u, v, k)
+            intersections[v].left_turn_edges.add(edge_key)
+            intersections[v].left_turn_fraction[edge_key] = fraction
+            n_lt += 1
+    print(f"  Left-turn lane approaches: {n_lt}")
+
+
 def _bearing_to_direction(bearing: float) -> str:
     """
     Classify a compass bearing (degrees clockwise from north) as 'ns' or 'ew'.
@@ -242,6 +296,11 @@ def build_sim_graph(
     rng = random.Random(seed)
     cycle_s = 2 * (green_s + yellow_s)
 
+    # Ensure turn:lanes tags are fetched alongside the default edge attributes.
+    for tag in _TURN_TAGS:
+        if tag not in ox.settings.useful_tags_way:
+            ox.settings.useful_tags_way = list(ox.settings.useful_tags_way) + [tag]
+
     print(f"Fetching street graph for '{address}' (radius={dist_m}m)...")
     G = ox.graph_from_address(address=address, dist=dist_m, network_type="drive")
     G = ox.add_edge_bearings(G)
@@ -287,6 +346,25 @@ def build_sim_graph(
                 if v2 != in_source
             ]
             intersection.routing[in_key] = out_keys
+
+    # --- Detect left-turn lanes before signal reconfiguration ---
+    _assign_left_turn_lanes(G, intersections)
+
+    # --- Left-turn routing: send cars to the perpendicular direction ---
+    for node_id, intersection in intersections.items():
+        for in_key, in_dir in intersection.edge_directions.items():
+            if in_key not in intersection.left_turn_edges:
+                continue
+            in_source = in_key[0]
+            cross_dir = "ew" if in_dir == "ns" else "ns"
+            intersection.routing_left[in_key] = [
+                (u2, v2, k2)
+                for u2, v2, k2 in G.out_edges(node_id, keys=True)
+                if v2 != in_source
+                and _bearing_to_direction(
+                    float(G.edges[(u2, v2, k2)].get("bearing", 0))
+                ) == cross_dir
+            ]
 
     # --- Reconfigure each signal to only phase through present directions ---
     # A 4-way intersection gets ["ew", "ns"]; a T-junction missing one leg
