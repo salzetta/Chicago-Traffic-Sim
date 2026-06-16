@@ -52,6 +52,116 @@ def _parse_speed_limit(edge_data: dict) -> float:
         return DEFAULT_SPEED_LIMIT_MPS
 
 
+def _assign_cardinal_neighbors(
+    G: nx.MultiDiGraph,
+    intersections: Dict[int, Intersection],
+) -> None:
+    """
+    For each intersection, find the nearest downstream neighbor in each of
+    the four cardinal directions (N, S, E, W) based on outgoing edge bearing.
+
+    When multiple outgoing edges fall in the same quadrant, the one whose
+    bearing is closest to the slot's centre (0 / 90 / 180 / 270°) wins.
+
+    Stored as inter.cardinal_neighbors = {"N": (node_id, edge_key) | None, ...}
+    """
+    _SLOTS = {"N": 0.0, "E": 90.0, "S": 180.0, "W": 270.0}
+
+    def _bearing_diff(b1: float, b2: float) -> float:
+        d = abs(b1 - b2) % 360
+        return min(d, 360 - d)
+
+    def _slot(bearing: float) -> str:
+        bearing = bearing % 360
+        if bearing >= 315 or bearing < 45:
+            return "N"
+        if bearing < 135:
+            return "E"
+        if bearing < 225:
+            return "S"
+        return "W"
+
+    for node_id, inter in intersections.items():
+        best_dev: Dict[str, float] = {s: float("inf") for s in _SLOTS}
+
+        for u, v, k in G.out_edges(node_id, keys=True):
+            if v not in intersections or v == node_id:
+                continue
+            bearing = float(G.edges[(u, v, k)].get("bearing", 0.0)) % 360
+            s = _slot(bearing)
+            dev = _bearing_diff(bearing, _SLOTS[s])
+            if dev < best_dev[s]:
+                best_dev[s] = dev
+                inter.cardinal_neighbors[s] = (v, (u, v, k))
+
+
+def _assign_oneway_features(
+    G: nx.MultiDiGraph,
+    intersections: Dict[int, Intersection],
+) -> None:
+    """
+    For each intersection, set ns_oneway and ew_oneway:
+        0.0  — direction absent or bidirectional street present
+       +1.0  — all NS approaches are northbound one-way
+       -1.0  — all NS approaches are southbound one-way
+       +1.0  — all EW approaches are eastbound one-way
+       -1.0  — all EW approaches are westbound one-way
+
+    Detection: an approach direction is one-way when every incoming edge
+    classified to that direction lacks a reverse edge in G.  The flow
+    direction is inferred from the average bearing of those edges.
+    """
+    for inter in intersections.values():
+        for direction, attr in (("ns", "ns_oneway"), ("ew", "ew_oneway")):
+            bearings = []
+            all_oneway = True
+
+            for edge_key, edge_dir in inter.edge_directions.items():
+                if edge_dir != direction:
+                    continue
+                u, v, _k = edge_key
+                bearings.append(float(G.edges[edge_key].get("bearing", 0.0)))
+                if G.has_edge(v, u):   # reverse exists → bidirectional street
+                    all_oneway = False
+
+            if not bearings or not all_oneway:
+                continue   # leave attribute at 0.0
+
+            avg = (sum(bearings) / len(bearings)) % 360
+            if direction == "ns":
+                # Bearing near 0°/360° → northbound; near 180° → southbound
+                setattr(inter, attr, 1.0 if (avg < 90 or avg > 270) else -1.0)
+            else:
+                # Bearing near 90° → eastbound; near 270° → westbound
+                setattr(inter, attr, 1.0 if 0 < avg < 180 else -1.0)
+
+
+def _classify_complexity(
+    G: nx.MultiDiGraph,
+    intersections: Dict[int, Intersection],
+    threshold: int = 5,
+) -> None:
+    """
+    Mark intersections with >= threshold unique road connections as 'complex'.
+    These nodes (5-way intersections, Wacker Drive confluences, etc.) get their
+    own shared-weight network in the trainer rather than sharing weights with
+    standard 4-way/T-junction intersections.
+    """
+    n_complex = 0
+    for nid, inter in intersections.items():
+        nbrs: set = set()
+        for u, v, _k in G.in_edges(nid, keys=True):
+            if u != nid:
+                nbrs.add(u)
+        for u, v, _k in G.out_edges(nid, keys=True):
+            if v != nid:
+                nbrs.add(v)
+        if len(nbrs) >= threshold:
+            inter.complexity_class = "complex"
+            n_complex += 1
+    print(f"  Complex intersections (≥{threshold} connections): {n_complex}")
+
+
 def _find_ramp_nodes(G: nx.MultiDiGraph) -> set:
     """
     Return the set of OSM nodes that sit at the boundary between highway
@@ -191,6 +301,14 @@ def build_sim_graph(
     print(f"  Signal phases — {phase_summary}")
     n_hw = sum(1 for s in road_segments.values() if s.is_highway)
     print(f"  Highway segments (unbounded cap, {HIGHWAY_FLOWING_HEADWAY_S}s headway): {n_hw}")
+
+    _assign_cardinal_neighbors(G, intersections)
+    _assign_oneway_features(G, intersections)
+    n_oneway = sum(
+        1 for i in intersections.values() if i.ns_oneway != 0.0 or i.ew_oneway != 0.0
+    )
+    print(f"  One-way corridor intersections: {n_oneway}")
+    _classify_complexity(G, intersections)
 
     ramp_nodes = _find_ramp_nodes(G)
     _assign_ramp_distances(G, intersections, ramp_nodes)

@@ -142,6 +142,16 @@ class TrafficLight:
             return 0.0
         return self._durations[self.phase] - self._elapsed
 
+    @property
+    def phase_elapsed_s(self) -> float:
+        """Seconds elapsed in the current phase (green or yellow)."""
+        return self._elapsed
+
+    @property
+    def phase_remaining_s(self) -> float:
+        """Seconds remaining in the current phase (green or yellow)."""
+        return max(0.0, self._durations[self.phase] - self._elapsed)
+
     def set_phase_duration(self, duration_s: float) -> None:
         """Override the duration of the currently active phase (call at phase start)."""
         self._durations[self.phase] = max(duration_s, 5.0)
@@ -240,6 +250,27 @@ class Intersection:
         self.distance_to_ramp_m: float = float("inf")
         self.ramp_sin: float = 0.0   # sin(bearing toward nearest ramp)
         self.ramp_cos: float = 0.0   # cos(bearing toward nearest ramp)
+
+        # One-way corridor indicator per signal direction.
+        # 0.0 = bidirectional (or direction absent),
+        # +1.0 = one-way in the positive sense (northbound / eastbound),
+        # -1.0 = one-way in the negative sense (southbound / westbound).
+        # Computed once by build_sim_graph() via _assign_oneway_features().
+        self.ns_oneway: float = 0.0
+        self.ew_oneway: float = 0.0
+
+        # Nearest downstream neighbor in each cardinal direction, stored as
+        # (neighbor_node_id, outgoing_edge_key).  None if no neighbor that way.
+        # Computed once by build_sim_graph() via _assign_cardinal_neighbors().
+        # Fixed ordering N/S/E/W aligns neighbor phase features with the
+        # ns_oneway / ew_oneway flags so the network can correlate them.
+        self.cardinal_neighbors: Dict[str, Optional[Tuple[int, Tuple[int, int, int]]]] = {
+            "N": None, "S": None, "E": None, "W": None,
+        }
+
+        # "standard" for 4-or-fewer unique road connections; "complex" for 5+.
+        # Set by build_sim_graph() via _classify_complexity().
+        self.complexity_class: str = "standard"
 
     def reconfigure_signal(self) -> None:
         """

@@ -6,8 +6,8 @@ import numpy as np
 from ..intersection import Intersection
 from ..simulation import SimulationEngine
 from .agent import (
-    SharedDQNAgent, GREEN_DURATIONS, MAX_NEIGHBORS,
-    QUEUE_NORM_CAP, STATE_DIM, MAX_RAMP_DIST_M, STALL_NORM_S,
+    SharedDQNAgent, GREEN_DURATIONS,
+    QUEUE_NORM_CAP, STATE_DIM, MAX_RAMP_DIST_M, STALL_NORM_S, PHASE_NORM_S,
 )
 
 # ── Training hyper-parameters ─────────────────────────────────────────────────
@@ -23,7 +23,7 @@ STALL_THRESHOLD_S = 180.0  # penalty starts after this many seconds of waiting
 
 class RLTrainer:
     """
-    Wires a SharedDQNAgent to a SimulationEngine via per-intersection callbacks.
+    Wires two SharedDQNAgents to a SimulationEngine via per-intersection callbacks.
 
     Decision points
     ---------------
@@ -36,6 +36,15 @@ class RLTrainer:
          (state_k, action_k, reward_k, state_{k+1}) in the replay buffer.
       5. Triggers a gradient update every TRAIN_EVERY decisions.
 
+    Two networks
+    ------------
+    agent_standard — shared weights for intersections with ≤4 unique road
+        connections (the vast majority: standard 4-way grid and T-junctions).
+    agent_complex  — shared weights for intersections with 5+ unique road
+        connections (Wacker Drive confluences, 5-way junctions, etc.).
+    Separating them prevents the unusual geometry of complex intersections
+    from polluting the gradients of the standard network.
+
     Reward
     ------
     reward = −(total_queued_at_this_intersection) / (2 × QUEUE_NORM_CAP)
@@ -45,35 +54,21 @@ class RLTrainer:
     decision is made.  The reward ∈ [−1, 0].
     """
 
-    def __init__(self, agent: SharedDQNAgent, intersections: Dict[int, Intersection]):
-        self.agent = agent
+    def __init__(
+        self,
+        agent_standard: SharedDQNAgent,
+        agent_complex: SharedDQNAgent,
+        intersections: Dict[int, Intersection],
+    ):
+        self.agent_standard = agent_standard
+        self.agent_complex = agent_complex
         self._intersections = intersections
-        self._neighbors: Dict[int, List[int]] = self._build_neighbors()
         self.epsilon = EPSILON_START
         self._pending: Dict[int, Tuple[np.ndarray, int]] = {}
         self._decisions = 0
 
-    # ── Neighbor map ─────────────────────────────────────────────────────────
-
-    def _build_neighbors(
-        self,
-    ) -> Dict[int, List[Tuple[int, Tuple[int, int, int]]]]:
-        """
-        For each intersection, collect up to MAX_NEIGHBORS downstream neighbors
-        together with the outgoing edge key that connects to each one.
-        Storing the edge key lets us later check whether that specific edge's
-        direction is green at the neighbor without assuming ns/ew labels.
-        """
-        nbr_map: Dict[int, List[Tuple[int, Tuple[int, int, int]]]] = {}
-        for node_id, inter in self._intersections.items():
-            seen: Dict[int, Tuple[int, int, int]] = {}  # neighbor_id → first edge key
-            for out_keys in inter.routing.values():
-                for out_key in out_keys:
-                    _, v, _ = out_key
-                    if v in self._intersections and v != node_id and v not in seen:
-                        seen[v] = out_key
-            nbr_map[node_id] = sorted(seen.items())[:MAX_NEIGHBORS]
-        return nbr_map
+    def _agent_for(self, inter: Intersection) -> SharedDQNAgent:
+        return self.agent_complex if inter.complexity_class == "complex" else self.agent_standard
 
     # ── State extraction ─────────────────────────────────────────────────────
 
@@ -100,21 +95,31 @@ class RLTrainer:
             min(1.0, inter.distance_to_ramp_m / MAX_RAMP_DIST_M),
             inter.ramp_sin,
             inter.ramp_cos,
+            inter.ns_oneway,   # 0=bidi, +1=northbound only, -1=southbound only
+            inter.ew_oneway,   # 0=bidi, +1=eastbound only,  -1=westbound only
         ]
 
     def _neighbor_features(self, inter: Intersection) -> List[float]:
+        # Fixed order N → S → E → W so the network can align these with
+        # ns_oneway / ew_oneway: e.g. ns_oneway=+1 means only the N slot matters.
         feats: List[float] = []
-        for nbr_id, out_key in self._neighbors.get(inter.node_id, []):
+        for slot in ("N", "S", "E", "W"):
+            entry = inter.cardinal_neighbors.get(slot)
+            if entry is None or entry[0] not in self._intersections:
+                feats.extend([0.0, 0.0, 0.0])
+                continue
+            nbr_id, out_key = entry
             nbr = self._intersections[nbr_id]
-            # What direction does our outgoing edge arrive from at the neighbor?
+            tl  = nbr.traffic_light
             arrival_dir = nbr.edge_directions.get(out_key)
             green_aligned = (
                 1.0 if arrival_dir is not None
-                and nbr.traffic_light.active_direction == arrival_dir
+                and tl.active_direction == arrival_dir
                 else 0.0
             )
             feats.append(green_aligned)
-        feats += [0.0] * (MAX_NEIGHBORS - len(feats))
+            feats.append(min(1.0, tl.phase_elapsed_s   / PHASE_NORM_S))
+            feats.append(min(1.0, tl.phase_remaining_s / PHASE_NORM_S))
         return feats
 
     def _get_state(self, inter: Intersection) -> np.ndarray:
@@ -144,27 +149,29 @@ class RLTrainer:
 
     # ── Callback factory ─────────────────────────────────────────────────────
 
-    def _make_callback(self, node_id: int):
+    def _make_callback(self, node_id: int, inter: Intersection):
         """
         Returns a closure that acts as the on_green_start hook for one intersection.
 
-        The closure fires every time that intersection's light turns green.
-        It closes over node_id and self so it can read/write self._pending and
-        call self.agent without any extra plumbing.
+        The agent (standard or complex) is resolved once at callback creation time
+        so the closure doesn't re-derive it on every green-phase event.
         """
+        agent = self._agent_for(inter)
+
         def callback(inter: Intersection, current_time: float, direction: str) -> None:
             state  = self._get_state(inter)
-            action = self.agent.act(state, self.epsilon)
+            action = agent.act(state, self.epsilon)
             inter.traffic_light.set_phase_duration(GREEN_DURATIONS[action])
 
             # Complete the transition started at the previous decision here
             if node_id in self._pending:
                 prev_state, prev_action = self._pending[node_id]
                 reward = self._compute_reward(inter)
-                self.agent.buffer.push(prev_state, prev_action, reward, state)
+                agent.buffer.push(prev_state, prev_action, reward, state)
                 self._decisions += 1
                 if self._decisions % TRAIN_EVERY == 0:
-                    self.agent.update()
+                    self.agent_standard.update()
+                    self.agent_complex.update()  # no-op if buffer too small
 
             self._pending[node_id] = (state, action)
 
@@ -180,14 +187,15 @@ class RLTrainer:
         self._pending = {}
 
         for inter in engine.intersections.values():
-            inter.on_green_start = self._make_callback(inter.node_id)
+            inter.on_green_start = self._make_callback(inter.node_id, inter)
 
         engine.run(EPISODE_DURATION_S, report_every_s=float("inf"))
 
         # Flush terminal transitions (no next decision in this episode)
         for node_id, (state, action) in self._pending.items():
-            reward = self._compute_reward(engine.intersections[node_id])
-            self.agent.buffer.push(state, action, reward, state, done=True)
+            inter = engine.intersections[node_id]
+            reward = self._compute_reward(inter)
+            self._agent_for(inter).buffer.push(state, action, reward, state, done=True)
 
         return engine.stats()
 
@@ -202,7 +210,8 @@ class RLTrainer:
         print(f"Training {n_episodes} episodes × {EPISODE_DURATION_S}s sim-time")
         dur_range = f"[{GREEN_DURATIONS[0]}..{GREEN_DURATIONS[-1]}] ({len(GREEN_DURATIONS)} choices)"
         print(f"State dim: {STATE_DIM}  |  Durations: {dur_range}  |  "
-              f"Buffer cap: {self.agent.buffer._buf.maxlen}")
+              f"Buffer cap: {self.agent_standard.buffer._buf.maxlen} (standard) / "
+              f"{self.agent_complex.buffer._buf.maxlen} (complex)")
         print("-" * 70)
 
         for ep in range(1, n_episodes + 1):
@@ -210,21 +219,18 @@ class RLTrainer:
             stats = self.run_episode(engine)
 
             # One more update pass at episode end
-            loss = self.agent.update()
+            loss_s = self.agent_standard.update()
+            loss_c = self.agent_complex.update()
 
             self.epsilon = max(EPSILON_MIN, self.epsilon * EPSILON_DECAY)
 
+            loss_s_str = f"{loss_s:.4f}" if loss_s is not None else "—"
+            loss_c_str = f"{loss_c:.4f}" if loss_c is not None else "—"
             print(
                 f"Ep {ep:3d}/{n_episodes} | "
                 f"passed={stats['cars_passed']:6d} | "
                 f"queued={stats['cars_queued']:4d} | "
                 f"ε={self.epsilon:.3f} | "
-                f"buf={len(self.agent.buffer):5d} | "
-                f"loss={loss:.4f}" if loss is not None else
-                f"Ep {ep:3d}/{n_episodes} | "
-                f"passed={stats['cars_passed']:6d} | "
-                f"queued={stats['cars_queued']:4d} | "
-                f"ε={self.epsilon:.3f} | "
-                f"buf={len(self.agent.buffer):5d} | "
-                f"loss=—"
+                f"buf={len(self.agent_standard.buffer):5d}/{len(self.agent_complex.buffer):3d} | "
+                f"loss={loss_s_str}/{loss_c_str}"
             )
