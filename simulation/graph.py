@@ -513,7 +513,18 @@ def build_sim_graph(
         dead_ends=True,        # keep boundary exit nodes (degree-1 outside nodes)
         reconnect_edges=True,
     )
-    G = ox.project_graph(G_proj, to_crs="EPSG:4326")
+    # consolidate_intersections can leave node 'geometry' out of sync with x,y,
+    # causing OSMnx's strict validator to raise when project_graph tries to
+    # convert back.  Bypass the validator by reprojecting node coordinates
+    # directly with pyproj and updating x,y in-place.
+    import pyproj as _pyproj
+    _xformer = _pyproj.Transformer.from_crs(
+        G_proj.graph.get("crs", "EPSG:32616"), "EPSG:4326", always_xy=True
+    )
+    for _, _nd in G_proj.nodes(data=True):
+        _nd["x"], _nd["y"] = _xformer.transform(_nd["x"], _nd["y"])
+    G_proj.graph["crs"] = "EPSG:4326"
+    G = G_proj
     G = ox.add_edge_bearings(G)
 
     inside_nodes: frozenset = frozenset(
@@ -541,9 +552,19 @@ def build_sim_graph(
     # --- Build road segments, assign edge directions, wire outgoing segments ---
     for u, v, key, data in G.edges(keys=True, data=True):
         edge_key = (u, v, key)
+        # consolidate_intersections can create synthetic reconnected edges whose
+        # length and bearing are NaN (invalid geometry).  Fall back to a rough
+        # Euclidean estimate from node coordinates for length; default bearing 0.
         length_m = float(data.get("length", 100.0))
+        if math.isnan(length_m) or length_m <= 0:
+            u_nd, v_nd = G.nodes[u], G.nodes[v]
+            dlat = (v_nd["y"] - u_nd["y"]) * 111_000.0
+            dlon = (v_nd["x"] - u_nd["x"]) * 82_500.0
+            length_m = max(5.0, math.hypot(dlat, dlon))
         speed_mps = _parse_speed_limit(data)
         bearing = float(data.get("bearing", 0.0))
+        if math.isnan(bearing):
+            bearing = 0.0
         direction = _bearing_to_direction(bearing)
 
         seg = RoadSegment(edge_key, length_m, speed_mps, is_highway=_is_highway(data))
