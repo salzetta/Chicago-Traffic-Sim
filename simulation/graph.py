@@ -282,15 +282,22 @@ _CONSOLIDATE_TOL_M   = 10.0  # merge radius for split one-way nodes (metres)
 # Tunnel attribute values that indicate a surface (non-underground) road.
 _SURFACE_TUNNEL_VALUES = frozenset(("", "no", "0", "false", "none", "nan"))
 
+# Pre-consolidation OSM node IDs that need a higher merge tolerance.
+# These are the two halves of the E Congress Plaza Dr / E Ida B Wells Dr
+# cluster near Grant Park — 30.6 m apart, just above the default 10 m threshold.
+# Tolerance 16 m merges them (16+16=32 > 30.6) without pulling in any other
+# node (nearest neighbour is 75 m away).
+_HIGH_TOLERANCE_OSMIDS: frozenset = frozenset({27440242, 2787305648})
+_HIGH_TOLERANCE_M: float = 16.0
+
 
 def _node_tolerances(G: nx.MultiDiGraph, default_m: float = _CONSOLIDATE_TOL_M) -> dict:
     """
     Per-node merge tolerance for consolidate_intersections().
 
-    Nodes adjacent to any tunnel or layer<0 edge receive tolerance=0 so they
-    are never folded into clusters with surface intersections directly above them
-    (critical for Lower Wacker Drive, which runs underground beneath street-level
-    intersections).  All other nodes get default_m.
+    - Underground/tunnel nodes → 0 m  (never merge across elevation levels)
+    - Congress/Ida B Wells cluster  → 16 m  (force-merge two halves 30.6 m apart)
+    - Everything else               → default_m (10 m)
     """
     underground: set = set()
     for u, v, data in G.edges(data=True):
@@ -311,7 +318,12 @@ def _node_tolerances(G: nx.MultiDiGraph, default_m: float = _CONSOLIDATE_TOL_M) 
         except (ValueError, TypeError):
             pass
     print(f"  Underground/tunnel nodes (tolerance=0): {len(underground)}")
-    return {nid: (0.0 if nid in underground else default_m) for nid in G.nodes()}
+    return {
+        nid: (0.0 if nid in underground
+              else _HIGH_TOLERANCE_M if nid in _HIGH_TOLERANCE_OSMIDS
+              else default_m)
+        for nid in G.nodes()
+    }
 
 
 def _assign_turn_weights(
@@ -420,24 +432,89 @@ out center tags;
     print(f"  Parking garage sinks: {n_snapped} garages snapped to intersections")
 
 
+# Post-consolidation lat/lon of nodes that should be demoted to outside_nodes
+# even though their centroid falls inside the bbox.
+# Node 0 (W Jackson / S Canal Bus Lane source) and node 2 (W Adams / Canal sink)
+# sit at the far western edge of the study area and have no meaningful interior
+# signal role (node 0 has zero incoming edges; node 2 has zero outgoing edges).
+# Moving them outside lets their neighbours (node 1 on W Jackson, node 3 on
+# W Adams) become proper boundary injection nodes.
+_FORCE_OUTER_COORDS: list = [
+    (41.87805, -87.63959),   # node 0 — W Jackson / Canal Bus Lane source
+    (41.87933, -87.63954),   # node 2 — W Adams / Canal Bus Lane sink
+]
+_FORCE_OUTER_MATCH_M: float = 20.0   # snap radius to find these by coordinates
+
+
+def _apply_manual_overrides(
+    G: nx.MultiDiGraph,
+    inside_nodes: frozenset,
+    outside_nodes: frozenset,
+) -> tuple:
+    """
+    Hand-specified corrections applied after consolidation:
+
+    1. Demote Canal Bus Lane endpoints (near W Jackson/Adams at Canal St) from
+       inside_nodes to outside_nodes.  Their neighbours then qualify as boundary
+       injection nodes.
+    2. Remove the Canal Bus Lane edge between those two demoted nodes.
+    """
+    to_demote: set = set()
+    for target_lat, target_lon in _FORCE_OUTER_COORDS:
+        best_dist, best_nid = float("inf"), None
+        for nid in inside_nodes:
+            dlat = (G.nodes[nid]["y"] - target_lat) * 111_000.0
+            dlon = (G.nodes[nid]["x"] - target_lon) * 82_500.0
+            d = math.hypot(dlat, dlon)
+            if d < best_dist:
+                best_dist, best_nid = d, nid
+        if best_nid is not None and best_dist <= _FORCE_OUTER_MATCH_M:
+            to_demote.add(best_nid)
+            print(f"  Manual override: demote node {best_nid} to outside "
+                  f"(dist to target={best_dist:.1f} m)")
+
+    new_inside  = frozenset(inside_nodes  - to_demote)
+    new_outside = frozenset(outside_nodes | to_demote)
+
+    # Remove any edge whose both endpoints were just demoted (Canal Bus Lane segment).
+    removed = 0
+    for u in to_demote:
+        for v in to_demote:
+            if u == v:
+                continue
+            for k in list(range(5)):
+                if G.has_edge(u, v, k):
+                    G.remove_edge(u, v, k)
+                    removed += 1
+    if removed:
+        print(f"  Manual override: removed {removed} intra-demoted edge(s) "
+              "(Canal Bus Lane)")
+
+    return G, new_inside, new_outside
+
+
 def _mark_boundary_nodes(
     G: nx.MultiDiGraph,
     intersections: Dict[int, Intersection],
     outside_nodes: frozenset,
 ) -> None:
     """
-    Mark inside intersections that have at least one outgoing edge to an outside
-    node.  These boundary nodes:
+    Mark inside intersections that border the outside.  A node qualifies if it
+    has either an outgoing edge to an outside node (exit) OR an incoming edge
+    from an outside node (entry-only, e.g. a source node that was demoted to
+    outside by _apply_manual_overrides).
+
+    Boundary nodes:
       - Get complexity_class = "boundary" (trained by a dedicated agent).
       - Get inject_rate = _DEFAULT_INJECT_RATE (Poisson inflow each step).
-      - Get entry_edge_keys populated (incoming edges from outside nodes).
-        Poisson arrivals are enqueued here so the boundary node's signal meters
-        when injected cars enter the simulation.
+      - Get entry_edge_keys = incoming edges from outside nodes; Poisson
+        arrivals are enqueued here so the boundary signal meters entry traffic.
     """
     n_boundary = 0
     for nid, inter in intersections.items():
-        has_exit = any(v in outside_nodes for _, v, _ in G.out_edges(nid, keys=True))
-        if not has_exit:
+        has_exit  = any(v in outside_nodes for _, v, _ in G.out_edges(nid, keys=True))
+        has_entry = any(u in outside_nodes for u, _, _ in G.in_edges(nid, keys=True))
+        if not (has_exit or has_entry):
             continue
         inter.is_boundary = True
         inter.complexity_class = "boundary"
@@ -537,6 +614,8 @@ def build_sim_graph(
         f"({len(inside_nodes)} inside, {len(outside_nodes)} outside bbox), "
         f"{G.number_of_edges()} edges"
     )
+
+    G, inside_nodes, outside_nodes = _apply_manual_overrides(G, inside_nodes, outside_nodes)
 
     intersections: Dict[int, Intersection] = {}
     road_segments: Dict[Tuple[int, int, int], RoadSegment] = {}
