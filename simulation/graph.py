@@ -277,6 +277,41 @@ def _assign_ramp_distances(
 
 
 _DEFAULT_INJECT_RATE = 0.3   # Poisson cars/second injected at each boundary node
+_CONSOLIDATE_TOL_M   = 10.0  # merge radius for split one-way nodes (metres)
+
+# Tunnel attribute values that indicate a surface (non-underground) road.
+_SURFACE_TUNNEL_VALUES = frozenset(("", "no", "0", "false", "none", "nan"))
+
+
+def _node_tolerances(G: nx.MultiDiGraph, default_m: float = _CONSOLIDATE_TOL_M) -> dict:
+    """
+    Per-node merge tolerance for consolidate_intersections().
+
+    Nodes adjacent to any tunnel or layer<0 edge receive tolerance=0 so they
+    are never folded into clusters with surface intersections directly above them
+    (critical for Lower Wacker Drive, which runs underground beneath street-level
+    intersections).  All other nodes get default_m.
+    """
+    underground: set = set()
+    for u, v, data in G.edges(data=True):
+        # Check tunnel tag (string or list from OSMnx)
+        tunnel = data.get("tunnel", "")
+        if isinstance(tunnel, list):
+            tunnel = tunnel[0] if tunnel else ""
+        if str(tunnel).strip().lower() not in _SURFACE_TUNNEL_VALUES:
+            underground.update((u, v))
+            continue
+        # Check layer tag (negative integer = below ground)
+        layer = data.get("layer", 0)
+        if isinstance(layer, list):
+            layer = layer[0] if layer else 0
+        try:
+            if int(str(layer).strip()) < 0:
+                underground.update((u, v))
+        except (ValueError, TypeError):
+            pass
+    print(f"  Underground/tunnel nodes (tolerance=0): {len(underground)}")
+    return {nid: (0.0 if nid in underground else default_m) for nid in G.nodes()}
 
 
 def _assign_turn_weights(
@@ -436,8 +471,8 @@ def build_sim_graph(
     rng = random.Random(seed)
     cycle_s = 2 * (green_s + yellow_s)
 
-    # Ensure turn:lanes tags are fetched alongside the default edge attributes.
-    for tag in _TURN_TAGS:
+    # Ensure turn:lanes and layer tags are fetched alongside the default edge attributes.
+    for tag in _TURN_TAGS + ["layer"]:
         if tag not in ox.settings.useful_tags_way:
             ox.settings.useful_tags_way = list(ox.settings.useful_tags_way) + [tag]
 
@@ -459,10 +494,26 @@ def build_sim_graph(
     def _in_bbox(lat: float, lon: float) -> bool:
         return _south <= lat <= _north and _west <= lon <= _east
 
-    print(f"Fetching street graph for '{address}' (radius={dist_m}m, truncate_by_edge=True)...")
+    print(f"Fetching street graph for '{address}' (radius={dist_m}m)...")
     G = ox.graph_from_address(
         address=address, dist=dist_m, network_type="drive", truncate_by_edge=True
     )
+    print(f"  Raw graph: {G.number_of_nodes()} nodes, {G.number_of_edges()} edges")
+
+    # Consolidate split one-way nodes (divided boulevards, parallel one-ways, etc.)
+    # into single intersection objects.  Per-node tolerance prevents Lower Wacker
+    # Drive's underground nodes from merging with street-level intersections above them.
+    print(f"  Consolidating split intersections (tolerance={_CONSOLIDATE_TOL_M:.0f} m)…")
+    tol = _node_tolerances(G, default_m=_CONSOLIDATE_TOL_M)
+    G_proj = ox.project_graph(G)
+    G_proj = ox.consolidate_intersections(
+        G_proj,
+        tolerance=tol,
+        rebuild_graph=True,
+        dead_ends=True,        # keep boundary exit nodes (degree-1 outside nodes)
+        reconnect_edges=True,
+    )
+    G = ox.project_graph(G_proj, to_crs="EPSG:4326")
     G = ox.add_edge_bearings(G)
 
     inside_nodes: frozenset = frozenset(
@@ -471,7 +522,7 @@ def build_sim_graph(
     )
     outside_nodes: frozenset = frozenset(G.nodes()) - inside_nodes
     print(
-        f"  {G.number_of_nodes()} nodes "
+        f"  After consolidation: {G.number_of_nodes()} nodes "
         f"({len(inside_nodes)} inside, {len(outside_nodes)} outside bbox), "
         f"{G.number_of_edges()} edges"
     )
@@ -501,6 +552,7 @@ def build_sim_graph(
         # Incoming edge direction at the downstream intersection
         if v in intersections:
             intersections[v].edge_directions[edge_key] = direction
+            seg.to_intersection = intersections[v]  # for capacity / spillback checks
 
         # Wire outgoing segment from the upstream intersection
         if u in intersections:

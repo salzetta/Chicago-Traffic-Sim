@@ -314,7 +314,7 @@ class Intersection:
         # parking_sink_prob : fraction of arriving cars that park (absorbed, not routed).
         # inject_rate       : Poisson rate (cars/second) of incoming boundary traffic.
         # routing_weights   : bearing-based weights aligned with routing[key] lists.
-        # inward_segments   : outgoing RoadSegments toward interior (used for injection).
+        # entry_edge_keys   : incoming edge keys from outside nodes (enqueue injection here).
         self.is_boundary: bool = False
         self.parking_sink_prob: float = 0.0
         self.inject_rate: float = 0.0

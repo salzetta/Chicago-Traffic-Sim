@@ -85,13 +85,22 @@ class SimulationEngine:
         # 2. Inject Poisson arrivals at boundary nodes.
         #    Cars are enqueued into the boundary node's own queue (keyed by the
         #    incoming outside-edge) so the boundary signal meters when they enter.
+        #    Capped by available road capacity so queue + in_transit ≤ max_capacity.
         for inter in self.intersections.values():
             if inter.inject_rate > 0.0 and inter.entry_edge_keys:
                 n = _poisson_sample(inter.inject_rate * self.dt, self._rng)
                 if n > 0:
                     n_per = max(1, n // len(inter.entry_edge_keys))
                     for ek in inter.entry_edge_keys:
-                        inter.queues[ek] += n_per
+                        seg = self.road_segments.get(ek)
+                        if seg is not None and not seg.is_highway:
+                            current_q = inter.queues.get(ek, 0)
+                            available = max(0, int(seg.max_capacity) - current_q - seg.cars_in_transit)
+                            add = min(n_per, available)
+                        else:
+                            add = n_per
+                        if add > 0:
+                            inter.queues[ek] += add
 
         # 3. Deliver arriving platoons; each intersection decides green-wave vs queue.
         #    Cars reaching outside nodes (boundary exits) silently vanish — they were

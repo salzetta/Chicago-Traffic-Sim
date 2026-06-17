@@ -49,27 +49,41 @@ class RoadSegment:
         self._in_transit: List[Tuple[float, int]] = []
         self.cars_in_transit: int = 0
 
+        # Set by build_sim_graph to the downstream Intersection (when inside the sim).
+        # dispatch() uses it to include the queued cars in the capacity check so that
+        # queue + in_transit never exceeds max_capacity (proper spillback modelling).
+        self.to_intersection = None
+
     @property
     def occupancy(self) -> float:
-        """Fraction of capacity in use; always 0.0 for highways (unbounded)."""
+        """Fraction of capacity in use (queue + in-transit); 0.0 for highways."""
         if self.is_highway:
             return 0.0
-        return self.cars_in_transit / self.max_capacity
+        queued = 0
+        if self.to_intersection is not None:
+            queued = (self.to_intersection.queues.get(self.edge_key, 0)
+                      + self.to_intersection.queues_left.get(self.edge_key, 0))
+        return (self.cars_in_transit + queued) / self.max_capacity
 
     def dispatch(self, n_cars: int, current_time: float) -> int:
         """
         Release n_cars from the upstream intersection onto this segment.
 
-        For regular segments, n_cars is capped by available capacity so the
-        segment never exceeds max_capacity in-transit cars.  Undispatched cars
-        remain in the caller's queue (spillback).
+        Available capacity = max_capacity − cars_in_transit − downstream_queue.
+        Accounting for the downstream queue prevents queue + in_transit from
+        exceeding max_capacity (spillback propagates upstream correctly).
 
-        Returns the number actually dispatched.
+        Returns the number actually dispatched; undispatched cars stay in the
+        caller's queue.
         """
         if n_cars <= 0:
             return 0
         if not self.is_highway:
-            available = max(0, int(self.max_capacity) - self.cars_in_transit)
+            queued = 0
+            if self.to_intersection is not None:
+                queued = (self.to_intersection.queues.get(self.edge_key, 0)
+                          + self.to_intersection.queues_left.get(self.edge_key, 0))
+            available = max(0, int(self.max_capacity) - self.cars_in_transit - queued)
             n_cars = min(n_cars, available)
         if n_cars <= 0:
             return 0
