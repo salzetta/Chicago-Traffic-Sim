@@ -1,0 +1,176 @@
+Node 43: I think this should be broken into two nodes, say A and B. I think A is where Ida B Wells meets with S Financial Pl, and B is where Ida B Wells meets S La Salle St. Now A is connected to 30, 31, 144. B is connected to 182, 142. A is also connected to B. Can you tell where these should be or should we build something that let
+
+---
+
+
+Node 181 and 182 should be connected into one node.
+
+RESPONSE: Cannot merge these. Node 181 is on N Michigan Ave near E Grand Ave (lat=41.88822)
+and node 182 is near N Michigan Ave / Randolph (lat=41.88672). They are ~200 m apart — that's
+two distinct blocks, not two halves of the same intersection. Consolidation at 10 m tolerance
+is correct to keep them separate.
+
+---
+
+The one-way from 142 -> 44 should say it connects 44 and 143. Maybe the light at 143 properly handles this, though.
+
+RESPONSE: Edge 142→44 does not exist in the current graph. Node 142 is an outside/exit node
+(S Canal St area, lat=41.87215) with no edge to node 44 (S Michigan Ave, lat=41.88132) — they
+are over 1 km apart. Node 143 is a boundary node on S Wacker Drive (lat=41.87446) that does
+correctly receive traffic from nodes 140, 151, and 152, and its signal handles those arrivals.
+No action needed here; the edge you described doesn't exist in this graph build.
+
+---
+
+Node 155 and 206: has outgoing edges to vertices that don't exactly make sense to me physically. Can you look closely at this and tell me what's going on here?
+
+
+---
+
+The following outer nodes should only produce vehicles to send them to their neighbors to populate the simulation. Their neighbors should then be "boundary" nodes that essentially get a poisson populated queue.
+What should be outer nodes: 107, 150, 151 (cut the edges between them and remove the path from 107 to 149).
+
+RESPONSE: Node 151 is already a boundary node (gets Poisson injection from outside via S Wacker
+Dr). Nodes 107 and 150 are interior nodes — they don't currently have edges leading to outside-
+bbox nodes, so the automatic boundary detection didn't flag them.
+
+Node 107 is on E Upper Wacker Drive (lat=41.88681, lon=-87.62731), connecting to 108 (E Wacker
+Place) and 109 (E Upper Wacker Dr). Node 150 is on W Washington St (lat=41.88324, lon=-87.63471)
+connecting from 114 and to 70.
+
+There is also no direct edge 107→149 in the current graph (107 goes to 108/109, not 149), so
+nothing to cut there. Can you double-check whether you're looking at node 107 specifically, or
+if the IDs shifted post-consolidation? If you can describe the physical streets (e.g., "the
+node where Upper Wacker meets X"), I can identify the right node and manually reclassify it
+as outer.
+
+---
+
+More outer nodes: 230, 2, 0 (cut edge 0->2), 231.
+
+RESPONSE: Nodes 230 and 231 do not exist in the current graph. Nodes 0 and 2 do exist:
+  Node 0  (lat=41.87805, lon=-87.63959): W Jackson Blvd / S Canal Bus Lane. Has no incoming
+           edges — it's a source node. Outgoing to 1 (W Jackson Blvd) and 2 (Canal Bus Lane).
+  Node 2  (lat=41.87933, lon=-87.63954): W Adams / S Canal area. Has no outgoing edges —
+           terminal node. Incoming from 0 (Canal Bus Lane) and 3 (W Adams St).
+  Edge 0→2 is the "South Canal Bus Lane" (highway=busway).
+
+Neither is currently a boundary node because they don't connect to outside-bbox nodes directly.
+They look like they sit at the western edge of the coverage area. We can manually reclassify
+0 and 2 as outer/injection nodes. Edge 0→2 (the bus lane segment) can be removed. Nodes 230
+and 231 are likely IDs from a pre-consolidation run that no longer exist.
+
+---
+
+There should be a node 137, did it get absorbed by a nearby node?
+
+RESPONSE: Node 137 still exists — it was NOT absorbed. It is at lat=41.88916, lon=-87.63402
+(N Lake St / N Franklin St area), incoming from 120, outgoing to 120 and 153. It's classified
+as an outside node because its centroid lands just outside the 800 m bbox, which is why it
+doesn't appear as an intersection in the viz. Its neighbors 120 and 153 are inside and should
+be boundary nodes. If you want 137 visible, we can either expand dist_m slightly or manually
+move its centroid inside.
+
+---
+
+Remove edge 126->124.
+
+RESPONSE: Edge 126→124 does not exist in the current graph. Node 126 is at E Randolph / N
+Columbus (lat=41.88436) and node 124 is at S Columbus Dr (lat=41.87623) — they are ~900 m
+apart with no direct connection. Node 126's only outgoing edges go to 188 (N Columbus Dr) and
+an outside node. Nothing to remove here. If you saw this edge in an earlier run, it was likely
+removed by consolidation or was from a different graph build.
+
+---
+
+40 and 34 should still exist as one big intersection.
+
+RESPONSE: Nodes 34 and 40 are both present but are two separate nodes, 30.6 m apart. They
+are at the E Congress Plaza Drive / E Ida B. Wells Drive junction near Grant Park (roughly
+41.876°N, -87.623°W). They were not merged because our consolidation tolerance is 10 m, and
+they are 31 m apart. Both have bidirectional edges to each other plus connections to 18, 33,
+41, 196, and 197 — so they form a small cluster that looks like one complex intersection on
+the ground. We can increase the per-node tolerance for 34 and 40 to ~35 m to force a merge, or
+handle this with a manual post-consolidation merge. Let me know and I'll implement whichever
+you prefer.
+
+---
+
+Nodes 210, 211, 125, 127 are actually one giant intersection. It's a complicated version of a T intersection without a road extending East. Let me know if you need help with this one.
+
+RESPONSE: The node IDs don't correspond to the same physical location in the current graph:
+  Node 210: E Benton Place near Wacker (lat=41.88513, lon=-87.62725)
+  Node 211: S Wacker Drive (lat=41.87993, lon=-87.63674)
+  Node 125: E Jackson Dr / S DuSable Lake Shore Dr (lat=41.87839, lon=-87.61744)
+  Node 127: E Monroe Dr boundary node (lat=41.88087, lon=-87.62208)
+
+These are spread across the entire map — they are definitely not one intersection. The IDs
+almost certainly come from a pre-consolidation graph build. Please describe the physical
+location (street names and approximate block) of the "giant T intersection" you're referring
+to, and I'll locate the correct nodes in the current graph.
+
+---
+
+It appears we're missing intersections 15 16, 129, and 128. 128 should be an outer intersection, so you can cut the edge between this and 132.
+
+RESPONSE: None of these are missing — they're all in the graph:
+  Node 15  (S Michigan Ave / E Jackson Drive): IS in the graph and rendered in the viz.
+           It's a merged cluster of two original OSM nodes. It has 4 incoming and 3 outgoing
+           edges (Michigan Ave + Jackson Dr).
+  Node 16  (S Columbus Dr / E Jackson Drive): IS in the graph, already a boundary node.
+  Node 128 (E Monroe Dr / S DuSable Lake Shore Dr, lat=41.88092): IS in the graph, already
+           classified as a boundary node. Its only outgoing interior edge goes to 125 (south on
+           Lake Shore Drive) and an outside node. There is NO edge 128→132 in the current graph
+           (132 is a separate outside node at W Polk / S Federal, over 1 km south). Nothing to cut.
+  Node 129 (W Polk / S Clark, lat=41.87225): IS in the graph but is an outside-bbox node, so
+           it doesn't appear as an intersection in the viz. It's a boundary exit point.
+
+If 15 and 16 truly aren't showing in your viz, try refreshing the page — the cache may have an
+older graph build.
+
+---
+
+Should 167, 217, and 198 be outer nodes?
+
+RESPONSE:
+  Node 167 (N Michigan Ave / E Lake St, lat=41.88577): This is a well-connected interior
+           junction with 4 edges (Michigan Ave north/south + Lake St east + Lake St west-ish).
+           It is comfortably inside the bbox. Unless there's a reason to treat it as a perimeter
+           node, keeping it interior seems correct.
+  Node 217: Does NOT exist in the current graph — likely a pre-consolidation ID.
+  Node 198 (N State St, lat=41.88865): Already a boundary node. It sits at the northern edge
+           of the coverage area on N State St and correctly gets Poisson injection from outside.
+
+---
+
+Can you tell me if the following are still intersections? They're not showing on the map: 197, 79, 171, 92, 77, 64, 65, 90, 80, 61, 81, 84, 71, 100, 101, 103.
+
+RESPONSE: All of these are in the graph. Only node 171 is an outside-bbox node (not rendered as
+an intersection). Every other node in this list IS in the intersections dict and should be
+visible in the Graph Inspector. Here's a quick location summary:
+  197: E Ida B Wells Dr / S Columbus Dr (lat=41.87562, lon=-87.62110) — interior
+  79:  near N Wells / W Kinzie area (lat=41.88070, lon=-87.63084) — interior
+  171: outside bbox — boundary exit node, not shown
+  92:  lat=41.88073, lon=-87.63084 area — interior
+  77:  lat=41.88070, lon=-87.63084 — interior
+  64, 65: W Adams / S Wacker area — interior
+  90, 80, 61, 81, 84, 71: scattered interior nodes
+  100: lat=41.88684, lon=-87.63544 — interior
+  101: boundary node (lat=41.88798, lon=-87.63637)
+  103: complex node (lat=41.88446, lon=-87.63708)
+If they're not visible, check whether the sidebar filters are hiding 1-direction or 0-direction
+nodes, or try zooming in — some of these are clustered close together.
+
+---
+
+Do all of these intersections have traffic lights?
+
+RESPONSE: 196 of the 198 intersections have traffic lights (at least one signal direction). The
+two exceptions are:
+  Node 0   (W Jackson / S Canal Bus Lane): no incoming edges at all — it's a pure source node
+            that generates outbound traffic only. No signal needed.
+  Node 213 (W Monroe St source): same situation — no incoming edges, one outgoing edge toward
+            177. Also no signal needed.
+All other nodes have at least a 1-direction signal. Note that 56 intersections are classified
+as 1-direction (a single approach direction — these are T-junctions or dead-ends-with-signal
+where only one axis of traffic appears), and 140 have the standard 2-direction (NS + EW) cycle.

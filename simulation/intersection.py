@@ -5,6 +5,13 @@ from typing import Dict, List, Optional, Tuple
 from .config import *
 
 
+def _active_dirs(active_dir: Optional[str]) -> set:
+    """Split a composite phase name like 'ns+ew' into {'ns', 'ew'}."""
+    if not active_dir:
+        return set()
+    return set(active_dir.split("+"))
+
+
 # ---------------------------------------------------------------------------
 # Integer allocation helper
 # ---------------------------------------------------------------------------
@@ -324,15 +331,37 @@ class Intersection:
         # controls when injected cars flow into the simulation interior.
         self.entry_edge_keys: List[Tuple[int, int, int]] = []
 
+        # Optional manual signal override: list of phase groups, where each
+        # group is a list of direction names that should be simultaneously
+        # green.  E.g. [["ns", "ew"], ["ne"]] creates two phases: the first
+        # has ns AND ew green together, the second has only ne green.
+        # Set by simulation/manual_edits.py; used by reconfigure_signal().
+        self._signal_override: Optional[List[List[str]]] = None
+
     def reconfigure_signal(self) -> None:
         """
         Replace the placeholder light with phases that match the actual geometry.
 
-        For each direction present (e.g. "ns", "ew"), if any incoming edge in
-        that direction has a dedicated left-turn lane a protected left-turn phase
-        ("ns_left", "ew_left") is prepended — the standard US lead-left order:
+        If a manual signal override is set (_signal_override), use those phase
+        groups directly.  Each group is a list of simultaneously-green directions
+        joined with '+' to form a composite phase name ("ns+ew").
+
+        Otherwise auto-detect phases from edge bearings.  For each direction
+        present, if any incoming edge in that direction has a dedicated left-turn
+        lane a protected left-turn phase is prepended (standard US lead-left):
             ns_left → ns → ew_left → ew  (phases without left turns are omitted)
         """
+        if self._signal_override:
+            # Build composite phase names; keep _direction_set as base dirs for
+            # stall-timer per-direction queue tracking.
+            phases = ["+".join(g) for g in self._signal_override if g]
+            self._direction_set = {d for g in self._signal_override for d in g}
+            if phases:
+                self.traffic_light = TrafficLight(
+                    phases, self._green_s, self._yellow_s, self._offset_s
+                )
+            return
+
         dirs = sorted(set(self.edge_directions.values()))
         phases: List[str] = []
         for d in dirs:
@@ -399,8 +428,11 @@ class Intersection:
         # ---- Through traffic: green-wave or queue catch-up ---------------
         existing_queue = self.queues.get(edge_key, 0)
         edge_dir = self.edge_directions.get(edge_key)
-        active_dir = self.traffic_light.active_direction
-        green_for_edge = edge_dir is not None and active_dir == edge_dir
+        # Support composite simultaneous phases like "ns+ew"
+        green_for_edge = (
+            edge_dir is not None
+            and edge_dir in _active_dirs(self.traffic_light.active_direction)
+        )
 
         if green_for_edge and existing_queue == 0:
             green_rem = self.traffic_light.green_remaining()
@@ -449,9 +481,17 @@ class Intersection:
         Increment per-direction stall timers each simulation step.
         Left-turn directions ("ns_left", "ew_left") check queues_left; through
         directions ("ns", "ew") check the regular queues.
+        Composite simultaneous phases ("ns+ew") are treated as active for each
+        constituent base direction.
         """
+        cur_dirs = _active_dirs(active_dir)
         for direction in self._direction_set:
-            if direction == active_dir:
+            if direction.endswith("_left"):
+                base_dir = direction[: -len("_left")]
+                is_active = active_dir is not None and active_dir == f"{base_dir}_left"
+            else:
+                is_active = direction in cur_dirs
+            if is_active:
                 self.stall_time[direction] = 0.0
             else:
                 if direction.endswith("_left"):
@@ -495,8 +535,10 @@ class Intersection:
                     self.queues_left[in_key] -= sent
                     self.total_cars_passed += sent
         else:
+            # Support composite simultaneous phases like "ns+ew"
+            active_dirs_set = _active_dirs(active_dir)
             for in_key, direction in self.edge_directions.items():
-                if direction != active_dir:
+                if direction not in active_dirs_set:
                     continue
                 queue = self.queues.get(in_key, 0)
                 if queue == 0:

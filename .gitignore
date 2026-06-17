@@ -3,3 +3,6 @@ __pycache__/
 *.pt
 cache/
 demand_cache.json
+.DS_Store
+.claude/
+DRL_LightManagement.pdf

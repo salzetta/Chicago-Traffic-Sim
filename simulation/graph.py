@@ -9,6 +9,7 @@ import osmnx as ox
 from .config import DEFAULT_GREEN_S, DEFAULT_YELLOW_S, DEFAULT_SPEED_LIMIT_MPS, MPH_TO_MPS, HIGHWAY_FLOWING_HEADWAY_S
 from .intersection import Intersection
 from .road_segment import RoadSegment
+from .manual_edits import apply_signal_overrides
 
 
 _TURN_TAGS = ["turn:lanes", "turn:lanes:forward", "turn:lanes:backward"]
@@ -602,6 +603,19 @@ def build_sim_graph(
         _nd["x"], _nd["y"] = _xformer.transform(_nd["x"], _nd["y"])
     G_proj.graph["crs"] = "EPSG:4326"
     G = G_proj
+
+    # OSMnx sometimes produces a catch-all cluster node (typically ID -1) for
+    # nodes with invalid geometry.  These have NaN x/y coordinates and are not
+    # real intersections.  Remove them before any downstream processing so they
+    # don't create ghost road segments or corrupt boundary detection.
+    _nan_nodes = [
+        n for n, d in G.nodes(data=True)
+        if math.isnan(float(d.get("x", 0.0))) or math.isnan(float(d.get("y", 0.0)))
+    ]
+    if _nan_nodes:
+        print(f"  Removing {len(_nan_nodes)} NaN-coordinate consolidation artifact(s): {_nan_nodes}")
+        G.remove_nodes_from(_nan_nodes)
+
     G = ox.add_edge_bearings(G)
 
     inside_nodes: frozenset = frozenset(
@@ -723,6 +737,9 @@ def build_sim_graph(
 
     # --- Mark boundary / exit nodes and wire injection segments ---
     _mark_boundary_nodes(G, intersections, outside_nodes)
+
+    # --- Apply manual signal overrides (from Graph Editor) ---
+    apply_signal_overrides(intersections)
 
     return G, intersections, road_segments
 
